@@ -372,6 +372,37 @@ jobs:
           if grep -q '^ *ksu_type(db, KERNEL_SU_FILE' "$R"; then echo "!!! ksu_type masih aktif"; exit 1; fi
           echo "OK: type ksu_file dihapus, label pindah ke adb_data_file"
 
+      - name: Rename domain ksu -> acak (SETUP-X fix danger SELinux Duck)
+        run: |
+          # SETUP-M (di atas) sudah menghapus type ksu_file. Tapi Duck build 1213/1214 juga
+          # memprobe DOMAIN u:r:ksu:s0 lewat relabel socket NETLINK_SELINUX: kalau tipe "ksu"
+          # terdefinisi di policy -> EACCES (ketahuan non-stock); kalau tidak -> EINVAL (stock).
+          # Di sini domain "ksu" di-rename ke nama ACAK per-build. Macro di selinux.h menyebar
+          # ke seluruh kernel (KERNEL_SU_CONTEXT, KSU_DEFAULT_SELINUX_DOMAIN, is_task_ksu_domain,
+          # rules.c ksu_type/permissive/allow), jadi semantik allow-all + permissive tetap, cuma
+          # namanya berubah -> root tetap jalan, "ksu" jadi tak terdefinisi -> danger SELinux hilang.
+          #
+          # Satu titik perlu remap: manager (prebuilt) menulis profile.selinux_domain="u:r:ksu:s0";
+          # kernel app_profile.c pakai string itu saat grant su per-app. Setelah rename, context itu
+          # tak terdefinisi -> transisi gagal. Jadi app_profile dipatch: kalau profil = "u:r:ksu:s0"
+          # (default manager), pakai KERNEL_SU_CONTEXT (nama acak). ksud restorecon/unload prebuilt
+          # yang hardcode "u:r:ksu:s0" no-op/gagal non-fatal (NoMount off = tak ada yg di-unmount).
+          set -euo pipefail
+          H=BakaSU/kernel/selinux/selinux.h
+          A=BakaSU/kernel/policy/app_profile.c
+          # nama acak diawali huruf, [a-z0-9]; od baca dari FILE (bukan pipe) -> aman di pipefail
+          DOM="z$(od -An -tx1 -N4 /dev/urandom | tr -d ' \n')"
+          echo "SETUP-X: domain ksu -> $DOM"
+          sed -i "s|#define KERNEL_SU_DOMAIN \"ksu\"|#define KERNEL_SU_DOMAIN \"$DOM\"|" "$H"
+          sed -i 's|setup_selinux(profile->selinux_domain, cred);|setup_selinux(strcmp(profile->selinux_domain, "u:r:ksu:s0") ? profile->selinux_domain : KERNEL_SU_CONTEXT, cred); /* SETUP-X: remap default manager */|' "$A"
+          echo "=== selinux.h ==="; grep -nE 'KERNEL_SU_DOMAIN|KERNEL_SU_CONTEXT' "$H"
+          echo "=== app_profile.c ==="; grep -n 'SETUP-X: remap' "$A"
+          grep -q "define KERNEL_SU_DOMAIN \"$DOM\"" "$H" || { echo "!!! rename domain gagal (pola selinux.h beda di ref ini)"; exit 1; }
+          if grep -q '#define KERNEL_SU_DOMAIN "ksu"' "$H"; then echo "!!! domain ksu masih ada"; exit 1; fi
+          grep -q 'SETUP-X: remap' "$A" || { echo "!!! remap app_profile.c gagal (pola beda)"; exit 1; }
+          if grep -qF 'setup_selinux(profile->selinux_domain, cred);' "$A"; then echo "!!! baris setup_selinux mentah masih ada"; exit 1; fi
+          echo "OK: domain ksu -> $DOM ; app_profile remap terpasang"
+
       - name: Tampilkan ksu.config final
         run: cat arch/arm64/configs/vendor/ksu.config
 
