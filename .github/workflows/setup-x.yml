@@ -367,7 +367,7 @@ jobs:
           echo "=== selinux.h ==="
           grep -n 'KERNEL_SU_FILE' "$H"
           echo "=== rules.c ==="
-          grep -n 'KERNEL_SU_FILE' "$R"
+          grep -n 'KERNEL_SU_FILE' "$R" || true
           grep -q 'define KERNEL_SU_FILE "adb_data_file"' "$H" || { echo "!!! macro tidak berubah"; exit 1; }
           if grep -q '^ *ksu_type(db, KERNEL_SU_FILE' "$R"; then echo "!!! ksu_type masih aktif"; exit 1; fi
           echo "OK: type ksu_file dihapus, label pindah ke adb_data_file"
