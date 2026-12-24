@@ -1,0 +1,564 @@
+name: Build ProtonPlus + BakaSU — RENAME + SU-EXEC FIX + SETCURRENT FIX (a52q) [SETUP-X2]
+
+# SETUP-X2 = varian SETUP-X yang memperbaiki 2 temuan 24 Des 2026 (lihat §11/§12 RANCANGAN):
+#   basis SETUP-I (BakaSU built-in manual hook, tanpa tracing lab)
+#   + BakaSU 2b558ca5ff (selinux_hide: parse once, original type, inode_setxattr LSM)
+#   + SETUP-K (CONFIG_NOMOUNT off)
+#   + SETUP-V (ADB_HIDE /data/adb -> ENOENT untuk uid>=10000)
+#   + §11 FIX: RENAME tipe ksu/ksu_file -> acak (GANTI SETUP-M). SETUP-M menghapus type ksu_file
+#     + allow-all -> app granted gagal exec su (EACCES) & label su `?`. Rename menyembunyikan tanpa
+#     mematikan: allow-all+permissive dipertahankan di type bernama acak -> su jalan & DirtySepolicy
+#     tetap bersih (probe nama "ksu_file"/"ksu" -> EINVAL seperti stock).
+#   + §12 FIX: hook setprocattr selinux_hide diset passthrough -> /proc/<pid>/attr/current
+#     byte-identik stock (hapus fingerprint "backup parser before SETCURRENT").
+# Tidak membawa SETUP-J/T/U/W (tracing lab). UAPI kernel dipaksa 4 agar cocok manager/ksud rc3 di HP.
+# CATATAN: setelah rename, ksu/ksu_file absen dari policy live & backup -> §12 jadi EINVAL simetris.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/SETUP-X-rename-suexec.yml'
+
+permissions:
+  contents: write
+
+env:
+  # --- identitas build stok a52q (menggantikan runner@runnervm76tkm) ---
+  KBUILD_BUILD_USER: dpi
+  KBUILD_BUILD_HOST: 21DJ6916
+  KBUILD_BUILD_TIMESTAMP: "Wed Jun 11 15:04:38 KST 2025"
+  STOCK_LOCALVERSION: "-perf-28693687-abA525FXXSCFYF1"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04   # 22.04 punya libtinfo5 yang dibutuhkan ckbuild.sh
+    steps:
+      # Commit dikunci: patch H mencocokkan blok hook KSU-Next di tree ini secara persis.
+      - name: Checkout kernel source (ProtonPlus ksu-susfs @2cc88ea)
+        uses: actions/checkout@v4
+        with:
+          repository: notfleshka/ProtonPlus-Resurrected
+          ref: 2cc88ea06dd3be9f5a936518fd06c5fece7a55aa
+          fetch-depth: 1
+
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet /opt/hostedtoolcache/CodeQL || true
+
+      # ── PENGERASAN 1: hilangkan tanda "+" dari uname ──────────────────────
+      - name: Kosongkan .scmversion (buang tanda "+")
+        run: |
+          printf '' > .scmversion
+          echo "  .scmversion dibuat kosong"
+
+      # ── PENGERASAN 2-6: defconfig (opsi KSU diatur oleh patch SETUP-H) ────
+      - name: Pengerasan defconfig (tanpa SUSFS)
+        run: |
+          cat >> arch/arm64/configs/vendor/ksu.config <<EOF
+
+          # --- tutup /proc/config.gz (kernel stok Samsung tidak punya) ---
+          # CONFIG_IKCONFIG_PROC is not set
+
+          # --- tutup dmesg dari aplikasi (Android user build normalnya begini) ---
+          CONFIG_SECURITY_DMESG_RESTRICT=y
+
+          # --- samarkan nama kernel jadi stok ---
+          CONFIG_LOCALVERSION="${STOCK_LOCALVERSION}"
+          # CONFIG_LOCALVERSION_AUTO is not set
+          EOF
+
+      # ── PENGERASAN 9-10 + core BakaSU (lihat setup-h-patch.sh) ──
+      - name: Terapkan patch SETUP-H (BakaSU manual hook + cmdline + status SELinux)
+        run: |
+          bash <<'SETUPH'
+          #!/usr/bin/env bash
+          # SETUP-H: core root diganti dari KernelSU-Next 1.x + SUSFS ke BakaSU (mode manual hook).
+          # Dijalankan dari root tree kernel ProtonPlus (branch ksu-susfs), lalu disusul
+          # setup-g-patch.sh (NoMount). Patch SETUP-E #7/#8 dan setup-f-patch.sh tidak dipakai lagi
+          # karena menyunting file KernelSU-Next; padanannya untuk BakaSU ada di bawah.
+          #
+          # Sumber tunggal: workflow SETUP-H-bakasu.yml menanam isi berkas ini apa adanya.
+          set -euo pipefail
+
+          BAKASU_URL="${BAKASU_URL:-https://github.com/Baka-SU/BakaSU}"
+          # main 13 Okt 2026 (sesudah v4.2.0-rc3): sudah membawa perbaikan selinux_hide untuk kernel
+          # lama (sidtab detection, time side-channel) dan scan manager tanpa fsnotify (throne hunt).
+          # Kbuild BakaSU wajib git clone lengkap: version code = 30000 + jumlah commit + 700 = 35227.
+          BAKASU_REF="${BAKASU_REF:-2b558ca5ff6ca0af90ecaee994c928301db4b4c4}"
+          # Manager yang dipasang di HP: v4.2.0-rc3 (35171) ber-UAPI 4. ksud menolak menjalankan
+          # post-fs-data/service/boot-completed (modul seperti Tricky Store) kalau UAPI kernel beda
+          # dengan UAPI ksud, jadi angka UAPI kernel disamakan. Satu-satunya perubahan UAPI sesudah
+          # rc3 adalah EVENT_SERVICES, event opsional yang tidak dikirim ksud rc3.
+          MANAGER_UAPI="${MANAGER_UAPI:-4}"
+
+          # ── 1. BakaSU sebagai drivers/kernelsu ────────────────────────────────────────
+          rm -rf KernelSU-Next BakaSU
+          git clone -q "$BAKASU_URL" BakaSU
+          git -C BakaSU checkout -q "$BAKASU_REF"
+          ln -sfn ../BakaSU/kernel drivers/kernelsu
+
+          # ── 2. Penyesuaian di sisi BakaSU ─────────────────────────────────────────────
+          # PENGERASAN 10 (padanan SETUP-F): memasang aturan SELinux (bawaan KSU + sepolicy.rule
+          # modul) tidak menaikkan /sys/fs/selinux/status. Kalau dinaikkan, aplikasi melihat
+          # sequence>0 dengan policyload=0 ("seqno split") selama selinux_hide belum aktif.
+          sed -i '/^[[:space:]]*selinux_status_update_policyload(/d' BakaSU/kernel/selinux/rules.c
+          sed -i "s/^static const __u32 KERNEL_SU_UAPI_VERSION = [0-9]*;\$/static const __u32 KERNEL_SU_UAPI_VERSION = ${MANAGER_UAPI};/" \
+              BakaSU/uapi/supercall.h
+
+          # ── 3. Hook manual sesuai bakasu.org/guide/manual-integrate (dicek ulang Kbuild) ──
+          # - exec: pola do_execve/compat_do_execve (dipakai ProtonPlus sejak awal; dokumen BakaSU
+          #   hanya melarangnya untuk Android 17 QPR2+). Tanpa hook post-execve di fs/exec.c,
+          #   BakaSU otomatis memakai LSM bprm_committed_creds — menghindari baca struct filename
+          #   yang sudah di-putname oleh do_execveat_common.
+          # - stat: tambah hook nilai balik newfstat/fstat64 (ukuran init.rc saat injeksi rc ksud).
+          # - read & input: hook manual KSU-Next dibuang; BakaSU memakai LSM file_permission dan
+          #   input_handler (ksu_vfs_read_hook bahkan ditolak Kbuild BakaSU).
+          # - reboot: jalur supercall BakaSU (fd driver). Aplikasi biasa tetap kena seccomp reboot.
+          # - faccessat, newfstatat/fstatat64, devpts (stub di BakaSU) dan hack transisi nosuid di
+          #   selinux/hooks.c dibiarkan: tanda tangannya cocok.
+          python3 - <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+
+          def edit(path, pattern, repl, count=1):
+              p = Path(path)
+              text = p.read_text()
+              new, n = re.subn(pattern, repl, text, flags=re.S)
+              if n != count:
+                  sys.exit(f"!!! {path}: pola ketemu {n}x, harus {count}x:\n{pattern}")
+              p.write_text(new)
+
+
+          EXEC_DECL = """#ifdef CONFIG_KSU_MANUAL_HOOK
+          __attribute__((hot))
+          extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,
+          				void *argv, void *envp, int *flags);
+          #endif
+          """
+          EXEC_CALL = """#ifdef CONFIG_KSU_MANUAL_HOOK%s
+          	ksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0);
+          #endif
+          """
+          edit("fs/exec.c", r"#ifdef CONFIG_KSU\nextern bool ksu_execveat_hook __read_mostly;\n.*?#endif\n",
+               lambda m: EXEC_DECL)
+          edit("fs/exec.c", r"#ifdef CONFIG_KSU\n\tif \(unlikely\(ksu_execveat_hook\)\)\n.*?#endif\n",
+               lambda m: EXEC_CALL % "")
+          edit("fs/exec.c", r"#ifdef CONFIG_KSU\n\tif \(!ksu_execveat_hook\)\n.*?#endif\n",
+               lambda m: EXEC_CALL % " /* ksud 32-bit dan su 32-on-64 */")
+
+          edit("fs/stat.c",
+               r"(#ifdef CONFIG_KSU\nextern int ksu_handle_stat\(int \*dfd, const char __user \*\*filename_user, int \*flags\);\n)(#endif\n)",
+               lambda m: m.group(1) + m.group(2) + """
+          #ifdef CONFIG_KSU_MANUAL_HOOK
+          extern void ksu_handle_newfstat_ret(unsigned int *fd, struct stat __user **statbuf_ptr);
+          #if defined(__ARCH_WANT_STAT64) || defined(__ARCH_WANT_COMPAT_STAT64)
+          extern void ksu_handle_fstat64_ret(unsigned long *fd, struct stat64 __user **statbuf_ptr);
+          #endif
+          #endif
+          """)
+          edit("fs/stat.c",
+               r"((?<!COMPAT_)SYSCALL_DEFINE2\(newfstat, unsigned int, fd, struct stat __user \*, statbuf\)\n\{\n(?:(?!\n\}).)*?\n)(\treturn error;\n\})",
+               lambda m: m.group(1) + "#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_newfstat_ret(&fd, &statbuf);\n#endif\n" + m.group(2))
+          edit("fs/stat.c",
+               r"(SYSCALL_DEFINE2\(fstat64, unsigned long, fd, struct stat64 __user \*, statbuf\)\n\{\n(?:(?!\n\}).)*?\n)(\treturn error;\n\})",
+               lambda m: m.group(1) + "#ifdef CONFIG_KSU_MANUAL_HOOK /* 32-bit */\n\tksu_handle_fstat64_ret(&fd, &statbuf);\n#endif\n" + m.group(2))
+
+          edit("fs/read_write.c", r"#ifdef CONFIG_KSU\nextern bool ksu_vfs_read_hook __read_mostly;\n.*?#endif\n\n?", "")
+          edit("fs/read_write.c", r"#ifdef CONFIG_KSU\n\t\tif \(unlikely\(ksu_vfs_read_hook\)\)[ \t]*\n[^\n]*ksu_handle_sys_read[^\n]*\n#endif\n", "")
+
+          edit("drivers/input/input.c", r"#ifdef CONFIG_KSU\nextern bool ksu_input_hook __read_mostly;\n.*?#endif\n\n?", "")
+          edit("drivers/input/input.c", r"#ifdef CONFIG_KSU\n\tif \(unlikely\(ksu_input_hook\)\)\n[^\n]*ksu_handle_input_handle_event[^\n]*\n#endif\n\n?", "")
+
+          edit("kernel/reboot.c",
+               r"(SYSCALL_DEFINE4\(reboot, int, magic1, int, magic2, unsigned int, cmd,\n\s*void __user \*, arg\)\n\{\n(?:(?!\n\}).)*?\tint ret = 0;\n)",
+               lambda m: """#ifdef CONFIG_KSU_MANUAL_HOOK
+          extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);
+          #endif
+
+          """ + m.group(1) + """
+          #ifdef CONFIG_KSU_MANUAL_HOOK
+          	ksu_handle_sys_reboot(magic1, magic2, cmd, &arg);
+          #endif
+          """)
+          print("hook manual BakaSU terpasang")
+          PY
+
+          # ── 4. Konfigurasi KSU (fragmen ksu.config) ──────────────────────────────────
+          # Buang semua opsi KSU-Next/SUSFS bawaan tree; SUSFS di BakaSU adalah pilihan "hook method"
+          # yang sedang dikunci upstream, jadi kode SUSFS di tree ikut tidak dikompilasi.
+          KCFG=arch/arm64/configs/vendor/ksu.config
+          sed -i '/CONFIG_KSU/d' "$KCFG"
+          cat >> "$KCFG" <<'EOF'
+
+          # BakaSU, manual hook (SETUP-H)
+          CONFIG_KSU=y
+          CONFIG_KSU_MANUAL_HOOK=y
+          # CONFIG_KSU_TRACEPOINT_HOOK is not set
+          # CONFIG_KSU_SUSFS is not set
+          CONFIG_KSU_MANUAL_HOOK_AUTO_SETUID_HOOK=y
+          CONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK=y
+          CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK=y
+          # CONFIG_KSU_DEBUG is not set
+          # CONFIG_KSU_TOOLKIT_SUPPORT is not set
+          EOF
+
+          # ── PENGERASAN 9: /proc/cmdline melaporkan bootloader terkunci ───────────────
+          # Sama persis dengan SETUP-E. init (second stage) membaca /proc/cmdline untuk mengisi
+          # ro.boot.*, jadi nilai "locked" terisi native sejak boot tanpa resetprop.
+          # First-stage init (SID awal "kernel") tetap diberi nilai asli: libfs_avb memakai
+          # verifiedbootstate == "orange" untuk mengizinkan vbmeta yang sudah di-disable.
+          cat > fs/proc/cmdline.c <<'EOF'
+          // SPDX-License-Identifier: GPL-2.0
+          #include <linux/fs.h>
+          #include <linux/init.h>
+          #include <linux/proc_fs.h>
+          #include <linux/security.h>
+          #include <linux/seq_file.h>
+          #include <linux/string.h>
+          #include <asm/setup.h>
+
+          #ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+          extern int susfs_spoof_cmdline_or_bootconfig(struct seq_file *m);
+          #endif
+
+          /* SECINITSID_KERNEL: SID semua task sebelum policy SELinux dimuat. */
+          #define KERNEL_INITIAL_SID 1
+
+          /* Salinan cmdline dengan status bootloader "locked"; saved_command_line asli
+           * tidak disentuh, jadi driver kernel tetap melihat nilai dari bootloader. */
+          static char locked_command_line[COMMAND_LINE_SIZE];
+
+          static void __init cmdline_set_flag(char *cmd, const char *flag, const char *val)
+          {
+          	size_t flag_len = strlen(flag), val_len = strlen(val);
+          	char *pos = cmd;
+
+          	while ((pos = strstr(pos, flag))) {
+          		char *start = pos + flag_len;
+          		char *end = start + strcspn(start, " ");
+
+          		if (strlen(cmd) - (end - start) + val_len >= COMMAND_LINE_SIZE)
+          			return;
+
+          		memmove(start + val_len, end, strlen(end) + 1);
+          		memcpy(start, val, val_len);
+          		pos = start + val_len;
+          	}
+          }
+
+          /* first-stage init (dan selinux_setup) butuh nilai asli untuk keputusan AVB. */
+          static bool cmdline_reader_is_early_init(void)
+          {
+          #ifdef CONFIG_SECURITY_SELINUX
+          	u32 sid = 0;
+
+          	security_task_getsecid(current, &sid);
+          	return sid == KERNEL_INITIAL_SID;
+          #else
+          	return true;
+          #endif
+          }
+
+          static int cmdline_proc_show(struct seq_file *m, void *v)
+          {
+          #ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+          	if (!susfs_spoof_cmdline_or_bootconfig(m)) {
+          		seq_putc(m, '\n');
+          		return 0;
+          	}
+          #endif
+          	if (cmdline_reader_is_early_init())
+          		seq_printf(m, "%s\n", saved_command_line);
+          	else
+          		seq_printf(m, "%s\n", locked_command_line);
+          	return 0;
+          }
+
+          static int cmdline_proc_open(struct inode *inode, struct file *file)
+          {
+          	return single_open(file, cmdline_proc_show, NULL);
+          }
+
+          static const struct file_operations cmdline_proc_fops = {
+          	.open		= cmdline_proc_open,
+          	.read		= seq_read,
+          	.llseek		= seq_lseek,
+          	.release	= single_release,
+          };
+
+          static int __init proc_cmdline_init(void)
+          {
+          	strlcpy(locked_command_line, saved_command_line, sizeof(locked_command_line));
+          	cmdline_set_flag(locked_command_line, "androidboot.verifiedbootstate=", "green");
+          	cmdline_set_flag(locked_command_line, "androidboot.flash.locked=", "1");
+          	cmdline_set_flag(locked_command_line, "androidboot.vbmeta.device_state=", "locked");
+          	cmdline_set_flag(locked_command_line, "androidboot.warranty_bit=", "0");
+          	proc_create("cmdline", 0, NULL, &cmdline_proc_fops);
+          	return 0;
+          }
+          fs_initcall(proc_cmdline_init);
+          EOF
+
+          # ── Gerbang mutu: gagal kalau ada patch yang tidak kena ──────────────────────
+          fail=0
+          check() { if eval "$2"; then echo "  OK    $1"; else echo "  GAGAL $1"; fail=1; fi; }
+          check "BakaSU di commit ${BAKASU_REF:0:12}"     "[ \"\$(git -C BakaSU rev-parse HEAD)\" = \"$BAKASU_REF\" ]"
+          check "drivers/kernelsu -> ../BakaSU/kernel"     "[ \"\$(readlink drivers/kernelsu)\" = ../BakaSU/kernel ] && [ -f drivers/kernelsu/Kbuild ]"
+          check "drivers/Kconfig & Makefile memuat kernelsu" "grep -q 'source \"drivers/kernelsu/Kconfig\"' drivers/Kconfig && grep -q 'obj-\$(CONFIG_KSU) += kernelsu/' drivers/Makefile"
+          check "UAPI kernel = $MANAGER_UAPI (sama dengan manager)" "grep -qx 'static const __u32 KERNEL_SU_UAPI_VERSION = $MANAGER_UAPI;' BakaSU/uapi/supercall.h"
+          check "rules.c: status SELinux tidak dinaikkan"  "! grep -q 'selinux_status_update_policyload' BakaSU/kernel/selinux/rules.c && [ \$(grep -c 'avc_ss_reset(' BakaSU/kernel/selinux/rules.c) -ge 2 ]"
+          check "exec.c: ksu_handle_execveat (deklarasi + 2 panggilan)" "[ \$(grep -c 'ksu_handle_execveat(' fs/exec.c) -eq 3 ] && ! grep -q 'ksu_execveat_hook\|ksu_handle_execveat_sucompat\|ksu_handle_post_execve' fs/exec.c"
+          check "open.c: ksu_handle_faccessat"             "grep -q 'ksu_handle_faccessat(&dfd, &filename, &mode, NULL)' fs/open.c"
+          check "stat.c: stat + newfstat_ret + fstat64_ret" "[ \$(grep -c 'ksu_handle_stat(&dfd' fs/stat.c) -eq 2 ] && grep -q 'ksu_handle_newfstat_ret(&fd, &statbuf)' fs/stat.c && grep -q 'ksu_handle_fstat64_ret(&fd, &statbuf)' fs/stat.c"
+          check "read_write.c: tanpa hook read KSU-Next"   "! grep -q 'ksu_vfs_read_hook\|ksu_handle_sys_read' fs/read_write.c"
+          check "input.c: tanpa hook input manual"          "! grep -q 'ksu_input_hook\|ksu_handle_input_handle_event' drivers/input/input.c"
+          check "reboot.c: ksu_handle_sys_reboot"          "grep -q 'ksu_handle_sys_reboot(magic1, magic2, cmd, &arg)' kernel/reboot.c"
+          check "hooks.c/security.c: tanpa hook terlarang" "! grep -q 'is_ksu_transition' security/selinux/hooks.c && { [ ! -f security/security.c ] || ! grep -q 'ksu_handle_rename' security/security.c; }"
+          check "ksu.config: manual hook, tanpa SUSFS"     "grep -qx 'CONFIG_KSU_MANUAL_HOOK=y' $KCFG && ! grep -q '^CONFIG_KSU_SUSFS' $KCFG"
+          check "cmdline.c ber-gate SID kernel"            "grep -q cmdline_reader_is_early_init fs/proc/cmdline.c"
+          [ "$fail" = "0" ] || { echo "!!! Patch SETUP-H tidak lengkap — build dihentikan."; exit 1; }
+          echo "Patch SETUP-H terpasang."
+          SETUPH
+
+      - name: Patch hide /data/adb dari proses app (SETUP-V)
+        run: |
+          F=$(find . -path '*/fs/namei.c' | head -1)
+          echo "namei.c = $F"
+          test -n "$F" || { echo '!!! namei.c tidak ketemu'; exit 1; }
+          python3 - "$F" <<'PYEOF'
+          import re, sys
+          p = sys.argv[1]
+          s = open(p).read()
+          if 'KSU_ADB_HIDE' in s:
+              print('sudah dipatch'); sys.exit(0)
+          # definisi link_path_walk bisa beda spasi/nama parameter antar tree
+          pat = r"(static\s+int\s+link_path_walk\s*\([^)]*\)\s*\{\s*\n)"
+          ins = (r'\1\t/* KSU_ADB_HIDE: /data/adb tak terlihat oleh proses app */\n'
+                 r'\tif (name && current_uid().val >= 10000 &&\n'
+                 r'\t    !strncmp(name, "/data/adb", 9))\n'
+                 r'\t\treturn -ENOENT;\n')
+          s2, n = re.subn(pat, ins, s, count=1)
+          if n != 1:
+              print('!!! definisi link_path_walk tidak ketemu (n=%d)' % n); sys.exit(1)
+          open(p, 'w').write(s2)
+          print('patch ok')
+          PYEOF
+          grep -n KSU_ADB_HIDE "$F" | head -5
+          grep -q KSU_ADB_HIDE "$F" || { echo '!!! patch gagal'; exit 1; }
+
+      - name: Matikan NoMount (uji A/B — SETUP-K)
+        run: |
+          KCFG=arch/arm64/configs/vendor/ksu.config
+          sed -i '/CONFIG_NOMOUNT/d' "$KCFG"
+          printf '\n# SETUP-K: NoMount dimatikan agar /sys/module/nomount tidak ada\n# CONFIG_NOMOUNT is not set\n' >> "$KCFG"
+          echo "=== baris NoMount di ksu.config ==="
+          grep -n 'NOMOUNT' "$KCFG" || true
+          if grep -qx 'CONFIG_NOMOUNT=y' "$KCFG"; then echo "!!! masih =y"; exit 1; fi
+          echo "OK: CONFIG_NOMOUNT tidak aktif"
+
+      # ── §11 FIX: rename tipe SELinux ksu/ksu_file -> acak (GANTI SETUP-M) ──
+      # Alih-alih MENGHAPUS type ksu_file (SETUP-M, yang mematikan `allow domain ksu_file execute`
+      # -> app granted gagal exec su, label su jadi `?`), kita RENAME domain+file ke nama acak dan
+      # PERTAHANKAN allow-all + permissive. Efek:
+      #   - su tetab bisa di-exec app granted (allow-all masih ada, cuma di type bernama acak).
+      #   - DirtySepolicy (yang probe nama tetap "ksu_file"/"ksu") tak menemukan apa-apa -> bersih.
+      #   - `ls -Z /system/bin/su` resolve ke type acak (bukan `?`), karena type tetap ada di policy.
+      # Dua macro di selinux.h merambat ke SELURUH kernel (KERNEL_SU_CONTEXT, KSU_FILE_CONTEXT,
+      # ksu_file_sid, rules.c ksu_type/allow...). Manager mengirim literal "u:r:ksu:s0" -> di-remap
+      # ke KERNEL_SU_CONTEXT (nama acak) di app_profile.c supaya grant tetap jalan.
+      - name: "Rename tipe SELinux ksu/ksu_file -> acak (§11 fix, ganti SETUP-M)"
+        run: |
+          set -euo pipefail
+          H=BakaSU/kernel/selinux/selinux.h
+          A=BakaSU/kernel/policy/app_profile.c
+          R=BakaSU/kernel/selinux/rules.c
+          # nama acak, diawali huruf, hanya [a-z0-9] (valid type SELinux); muat di buffer 64.
+          DOM="z$(od -An -tx1 -N4 /dev/urandom | tr -d ' \n')"
+          FIL="z$(od -An -tx1 -N4 /dev/urandom | tr -d ' \n')"
+          echo "§11: ksu -> $DOM ; ksu_file -> $FIL"
+          sed -i "s|#define KERNEL_SU_DOMAIN \"ksu\"|#define KERNEL_SU_DOMAIN \"$DOM\"|" "$H"
+          sed -i "s|#define KERNEL_SU_FILE \"ksu_file\"|#define KERNEL_SU_FILE \"$FIL\"|" "$H"
+          sed -i 's|setup_selinux(profile->selinux_domain, cred);|setup_selinux(strcmp(profile->selinux_domain, "u:r:ksu:s0") ? profile->selinux_domain : KERNEL_SU_CONTEXT, cred); /* §11: remap manager "u:r:ksu:s0" -> domain acak */|' "$A"
+          echo "=== selinux.h ==="; grep -nE 'KERNEL_SU_DOMAIN|KERNEL_SU_FILE|KSU_FILE_CONTEXT' "$H"
+          echo "=== app_profile.c ==="; grep -n '§11: remap' "$A"
+          echo "=== rules.c (allow-all & permissive HARUS tetap ada) ==="; grep -nE 'ksu_permissive\(db, KERNEL_SU_DOMAIN\)|ksu_allow\(db, "domain", KERNEL_SU_FILE, ALL, ALL\)' "$R"
+          # gerbang mutu
+          fail=0
+          grep -qE '#define KERNEL_SU_DOMAIN "ksu"' "$H" && { echo "!!! domain MASIH ksu"; fail=1; }
+          grep -qE '#define KERNEL_SU_FILE "ksu_file"' "$H" && { echo "!!! file MASIH ksu_file"; fail=1; }
+          grep -qE "#define KERNEL_SU_DOMAIN \"$DOM\"" "$H" || { echo "!!! domain acak tak terpasang"; fail=1; }
+          grep -qE "#define KERNEL_SU_FILE \"$FIL\"" "$H"   || { echo "!!! file acak tak terpasang"; fail=1; }
+          grep -q 'ksu_allow(db, "domain", KERNEL_SU_FILE, ALL, ALL);' "$R" || { echo "!!! allow-all ksu_file HILANG (su akan mati)"; fail=1; }
+          grep -q 'ksu_permissive(db, KERNEL_SU_DOMAIN);' "$R" || { echo "!!! permissive HILANG"; fail=1; }
+          grep -q '§11: remap' "$A" || { echo "!!! remap manager tak terpasang"; fail=1; }
+          [ "$fail" = "0" ] || { echo "!!! Patch §11 (rename) tidak lengkap — build dihentikan."; exit 1; }
+          echo "OK §11: ksu->$DOM, ksu_file->$FIL, allow-all+permissive dipertahankan."
+
+      # ── §12 FIX: neutralkan reimplementasi hook setprocattr selinux_hide ──
+      # Hook ksu_handle_selinux_setprocattr() me-resolve konteks /proc/<pid>/attr/current lewat
+      # security_context_to_sid_live() (policy LIVE) untuk SEMUA uid>=10000, sedang validasi
+      # /sys/fs/selinux/context di-route ke policy BACKUP. String konteks yang sama bisa beda hasil
+      # (EINVAL vs EACCES) = fingerprint Duck "backup parser before SETCURRENT". Setelah §11 (rename),
+      # hook ini redundan. Kita paksa hook SELALU defer ke handler stok -> /proc/attr/current
+      # byte-identik dengan kernel non-root. Root escalation TIDAK lewat jalur ini (pakai execve-hook
+      # -> transive_to_domain), jadi mematikan reimplementasi ini tidak membuka root apa pun.
+      - name: "Neutralkan hook setprocattr selinux_hide (§12 fix, hapus paradox SETCURRENT)"
+        run: |
+          set -euo pipefail
+          SH=BakaSU/kernel/feature/selinux_hide/selinux_hide_auto.c
+          [ -f "$SH" ] || { echo "!!! $SH tidak ada (base BakaSU bukan 2b558?)"; exit 1; }
+          python3 - "$SH" <<'PY'
+          import sys
+          p = sys.argv[1]
+          s = open(p).read()
+          # anchor UNIK ke handler setprocattr: gate uid diikuti blok strcmp(name,"current").
+          old = ('    if (likely(ksu_get_uid_t(current_uid()) < 10000)) {\n'
+                 '        goto call_orig;\n'
+                 '    }\n\n'
+                 '    if (strcmp(name, "current")) {\n')
+          new = ('    /* SETUP-X §12: selalu defer ke handler stok (hapus paradox live-vs-backup).\n'
+                 '       Root escalation pakai execve-hook->transive_to_domain, bukan hook ini. */\n'
+                 '    if (likely(1)) {\n'
+                 '        goto call_orig;\n'
+                 '    }\n\n'
+                 '    if (strcmp(name, "current")) {\n')
+          n = s.count(old)
+          if n != 1:
+              sys.stderr.write("!!! anchor setprocattr ketemu %d kali (harus 1) — abort\n" % n)
+              sys.exit(1)
+          open(p, "w").write(s.replace(old, new))
+          print("OK §12: setprocattr diset passthrough (1 lokasi).")
+          PY
+          echo "=== verifikasi ==="
+          grep -n 'SETUP-X §12' "$SH"
+          grep -q 'SETUP-X §12: selalu defer' "$SH" || { echo "!!! marker §12 tak ada"; exit 1; }
+          echo "OK §12 terpasang."
+
+      - name: Tampilkan ksu.config final
+        run: cat arch/arm64/configs/vendor/ksu.config
+
+      - name: Force build target ke a52q
+        run: sed -i 's/^DO_A72Q=1/DO_A72Q=0/' ckbuild.sh
+
+      # Port BakaSU ke kernel 4.14 non-GKI belum diuji CI upstream: "make -k" supaya satu
+      # kali build gagal menampilkan SEMUA error compile, bukan hanya yang pertama.
+      - name: make -k (kumpulkan semua error sekaligus)
+        run: |
+          sed -i 's/make -j\$(nproc --all) O=out/make -k -j$(nproc --all) O=out/' ckbuild.sh
+          [ "$(grep -c 'make -k -j' ckbuild.sh)" = "2" ] || { echo "!!! sed make -k tidak kena"; exit 1; }
+
+      - name: Build kernel (BakaSU + a52q)
+        run: |
+          chmod +x ckbuild.sh
+          bash ckbuild.sh ka52
+
+      - name: Ringkasan Kbuild BakaSU + error (kirim ini kalau build gagal)
+        if: always()
+        run: |
+          [ -f log.txt ] || { echo "log.txt tidak ada"; exit 0; }
+          echo "=== info Kbuild BakaSU ==="
+          grep -E -- "-- BakaSU|BakaSU/|BakaSU version|KERNEL_TYPE|Supported Managers" log.txt | sort -u | head -60 || true
+          echo
+          echo "=== error compile/link (maks 120 baris) ==="
+          grep -nE "error:|Error [0-9]+|undefined reference|undefined symbol|You should integrate|incompatible hook" log.txt | head -120 || true
+
+      # ── GERBANG MUTU: selinux_hide BakaSU baru & versi terkompilasi ─────
+      - name: Verifikasi selinux_hide baru di log Kbuild
+        run: |
+          fail=0
+          check() { if grep -qF -- "$2" log.txt; then echo "  OK    $1"; else echo "  GAGAL $1"; fail=1; fi; }
+          check "kernel_compat: sidtab ber-hash terdeteksi" "-- BakaSU/compat: found hash indexed sidtab"
+          check "BakaSU version code tercetak" "-- BakaSU version code:"
+          [ "$fail" = "0" ] || { echo "!!! Build tidak memenuhi syarat SETUP-X — jangan di-flash."; exit 1; }
+          echo "selinux_hide BakaSU baru (2b558) ikut terkompilasi."
+
+      # ── GERBANG MUTU: build gagal kalau ada satu saja yang meleset ────────
+      - name: Verifikasi target pengerasan di out/.config
+        run: |
+          C=out/.config
+          fail=0
+          check_set() { grep -qx "$1" "$C" && echo "  OK    $1" || { echo "  GAGAL $1"; fail=1; }; }
+          # Opsi "harus mati" bisa muncul sebagai "# X is not set" ATAU tidak muncul
+          # sama sekali (kalau dependensinya ikut mati). Keduanya benar — yang salah
+          # hanya kalau ia benar-benar =y.
+          check_off() {
+            if grep -qx "$1=y" "$C"; then
+              echo "  GAGAL $1 masih =y"; fail=1
+            elif grep -qx "# $1 is not set" "$C"; then
+              echo "  OK    $1 = n"
+            else
+              echo "  OK    $1 tidak ada di config (dependensi mati)"
+            fi
+          }
+
+          echo "=== harus AKTIF ==="
+          check_set 'CONFIG_KSU=y'
+          check_set 'CONFIG_KSU_MANUAL_HOOK=y'
+          check_set 'CONFIG_KSU_MANUAL_HOOK_AUTO_SETUID_HOOK=y'
+          check_set 'CONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK=y'
+          check_set 'CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK=y'
+          check_set 'CONFIG_SECURITY_DMESG_RESTRICT=y'
+          check_set 'CONFIG_KALLSYMS_ALL=y'            # BakaSU mencari simbol SELinux statis lewat kallsyms
+          check_off 'CONFIG_NOMOUNT'                   # SETUP-K: NoMount dimatikan
+          echo "=== tanpa tracing lab (SETUP-X) ==="
+          check_off 'CONFIG_KSU_KPROBES_HOOK'
+
+          echo "=== harus MATI ==="
+          check_off 'CONFIG_KSU_SUSFS'
+          check_off 'CONFIG_KSU_TRACEPOINT_HOOK'
+          check_off 'CONFIG_KSU_DEBUG'                 # debug = adb shell root tanpa izin + log ramai
+          check_off 'CONFIG_IKCONFIG_PROC'
+
+          echo "=== LOCALVERSION ==="
+          grep '^CONFIG_LOCALVERSION=' "$C" || { echo "  GAGAL LOCALVERSION tidak ada"; fail=1; }
+          if grep -qx "CONFIG_LOCALVERSION=\"${STOCK_LOCALVERSION}\"" "$C"; then
+            echo "  OK    LOCALVERSION = ${STOCK_LOCALVERSION}"
+          else
+            echo "  GAGAL LOCALVERSION tidak tertimpa — defconfig utama menang."
+            fail=1
+          fi
+
+          [ "$fail" = "0" ] || { echo; echo "!!! Ada target pengerasan yang meleset — build dihentikan."; exit 1; }
+          echo; echo "Semua target pengerasan tercapai."
+
+      - name: Tampilkan identitas kernel hasil build
+        run: |
+          echo "=== string versi di dalam kernel hasil build ==="
+          strings -a out/arch/arm64/boot/Image* 2>/dev/null | grep -m2 "Linux version" || \
+            echo "  (terkompresi — periksa setelah flash lewat: cat /proc/version)"
+          echo
+          echo "Target yang diharapkan setelah flash:"
+          echo "  4.14.190${STOCK_LOCALVERSION} (${KBUILD_BUILD_USER}@${KBUILD_BUILD_HOST}) ... ${KBUILD_BUILD_TIMESTAMP}"
+
+      - name: Upload flashable zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProtonPlus-BakaSU-STEALTH-X-a52q
+          path: ProtonPlus_Resurrected_*.zip
+          if-no-files-found: error
+
+      - name: Publikasi zip ke Release publik
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="setup-x2-rename-suexec-${{ github.run_id }}"
+          gh release create "$TAG" ProtonPlus_Resurrected_*.zip --repo "${{ github.repository }}" --title "$TAG" --notes "SETUP-X2 (rename + su-exec §11 + setprocattr §12) build ${{ github.sha }}"
+      - name: Upload .config final (untuk audit)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: final-config
+          path: out/.config
+          if-no-files-found: ignore
+
+      - name: Upload build log (untuk debugging)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: log.txt
+          if-no-files-found: ignore
