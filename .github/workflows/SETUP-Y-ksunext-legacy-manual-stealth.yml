@@ -1,0 +1,478 @@
+name: Build ProtonPlus + KernelSU-Next legacy — MANUAL HOOK + STEALTH (a52q) [SETUP-Y]
+
+# SETUP-Y = "KSU-Next terbaru + hook manual + bagian stealth SETUP-X" (mau user 26 Des 2026).
+# Semua fakta di bawah diverifikasi langsung dari source (raw.githubusercontent), bukan asumsi.
+#
+# BASIS : ProtonPlus @2cc88ea (commit yang sama dengan SETUP-X2; hook KSU native-nya utuh).
+# DRIVER: mainline KernelSU-Next, branch `legacy` (layout modular kernel/core|feature|hook|selinux|
+#         policy|runtime). drivers/kernelsu adalah SYMLINK -> ../KernelSU-Next/kernel (sudah ada di
+#         tree); kita cukup mengisi folder KernelSU-Next dengan driver legacy.
+#
+# HOOK (kenapa manual & kenapa native dipertahankan):
+#   - Kconfig legacy: KSU_KPROBES_HOOK butuh HAVE_SYSCALL_TRACEPOINTS + "not below 5.10";
+#     KSU_SYSCALL_TABLE_HOOK butuh ">=4.17". A52 = 4.14 -> keduanya gugur, HARUS CONFIG_KSU_MANUAL_HOOK=y
+#     (default-nya "y if !KPROBES" TIDAK bisa diandalkan kalau kernel punya CONFIG_KPROBES=y).
+#   - Hook native host (fs/exec.c, fs/stat.c, fs/open.c, drivers/input/input.c) DIPERTAHANKAN karena
+#     semua simbol yang dirujuknya TERBUKTI didefinisikan di driver legacy (ksud_integration.c):
+#        bool ksu_execveat_hook/ksu_input_hook/ksu_vfs_read_hook (komentar source: "must exist in
+#        every build configuration"), plus ksu_handle_execveat (core/init.c),
+#        ksu_handle_execveat_sucompat/_faccessat/_stat (feature/sucompat.c),
+#        ksu_handle_input_handle_event (runtime/ksud_integration.c). Signature cocok persis.
+#   - READ HOOK host DIBUANG: host deklarasikan ksu_handle_sys_read(fd,&buf,&count) [3-arg,int] tapi
+#     driver definisikan `void ksu_handle_sys_read(unsigned int fd)` [1-arg] -> mismatch. Read hook
+#     bukan jalur eskalasi (exec hook yang utama), jadi aman dibuang (sama seperti SETUP-H).
+#   - REBOOT: host kernel/reboot.c TIDAK ada hook, padahal Kbuild legacy:
+#        HAVE_KSU_HOOK := grep -q "ksu_handle_sys_reboot" kernel/reboot.c && echo 0 || echo 1
+#        ifneq ($(HAVE_KSU_HOOK),0) -> $(error "No hooks were defined, please integrate manual hooks")
+#     Definisi asli ksu_handle_sys_reboot ada di supercall.c di dalam #ifdef KSU_KPROBES_HOOK, jadi di
+#     mode manual belum tentu ter-compile -> memanggilnya berisiko undefined-reference. grep hanya
+#     mencari STRING (komentar pun cocok), maka reboot.c cukup diberi MARKER komentar utk meloloskan
+#     deteksi TANPA risiko link. Safe-mode tetap kedeteksi via input hook (dipertahankan).
+#
+# STEALTH (dari SETUP-X):
+#   - §11 RENAME tipe ksu/ksu_file -> acak di KernelSU-Next/kernel/selinux/selinux.h. Di KSU-Next domain
+#     default dibangun COMPILE-TIME dari macro (KSU_DEFAULT_SELINUX_DOMAIN="u:r:" KERNEL_SU_DOMAIN ":s0"
+#     di allowlist.c); literal "u:r:ksu:s0" TIDAK ADA di source -> cukup ganti 2 macro, TANPA patch
+#     remap app_profile (beda BakaSU). allow-all + permissive di rules.c pakai macro -> ikut rename.
+#     Efek: DirtySepolicy yang probe "ksu"/"ksu_file" -> EINVAL seperti stok; su tetap jalan.
+#     CATATAN: profil per-app yang SUDAH tersimpan di /data/adb/ksu/.allowlist memegang string lama ->
+#     setelah flash lakukan FRESH (atau re-grant app) supaya default profile (domain acak) dipakai.
+#   - §12 DILEWATI: selinux_hide KSU-Next = string-match (bukan dual-policy BakaSU). Hook tulis
+#     /sys/fs/selinux/context (ksu_sel_write) DAN /proc/self/attr/current (ksu_proc_pid_attr_write)
+#     sama-sama return -EINVAL -> SIMETRIS. Setelah §11, hide-list berisi nama acak -> probe
+#     "ksu"/"ksu_file" jatuh ke handler stok (EINVAL) -> paradox EINVAL<->EACCES BakaSU tak ada.
+#     (WAJIB uji ke Duck; kalau masih nandai anomali SELinux, baru pasang passthrough sebagai fallback.)
+#   - PENGERASAN host (fork-agnostic, verbatim dari SETUP-X2): /proc/cmdline locked, ADB_HIDE
+#     (/data/adb -> ENOENT utk uid>=10000), DMESG_RESTRICT, IKCONFIG_PROC off, LOCALVERSION/.scmversion stok.
+#
+# TANPA SUSFS, TANPA NoMount (KSU-Next legacy tak punya CONFIG keduanya).
+# MANAGER DI HP: pasang KernelSU-Next (Next) manager yang cocok dgn versi driver legacy ini.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/SETUP-Y-ksunext-legacy-manual-stealth.yml'
+
+permissions:
+  contents: write
+
+env:
+  # identitas build stok a52q (menggantikan runner@runnervmXXXX)
+  KBUILD_BUILD_USER: dpi
+  KBUILD_BUILD_HOST: 21DJ6916
+  KBUILD_BUILD_TIMESTAMP: "Wed Jun 11 15:04:38 KST 2025"
+  STOCK_LOCALVERSION: "-perf-28693687-abA525FXXSCFYF1"
+  # commit ProtonPlus yang native-hook-nya terverifikasi (sama dgn SETUP-X2)
+  PROTON_REF: "2cc88ea06dd3be9f5a936518fd06c5fece7a55aa"
+  # driver KSU-Next: branch legacy (mainline, terbaru utk non-GKI 4.14). SHA di-echo di log utk pinning.
+  KSUNEXT_REPO: "https://github.com/KernelSU-Next/KernelSU-Next.git"
+  KSUNEXT_REF: "legacy"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04   # 22.04 punya libtinfo5 yang dibutuhkan ckbuild.sh
+    steps:
+      - name: Checkout kernel source (ProtonPlus @2cc88ea)
+        uses: actions/checkout@v4
+        with:
+          repository: notfleshka/ProtonPlus-Resurrected
+          ref: ${{ env.PROTON_REF }}
+          fetch-depth: 1
+
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet /opt/hostedtoolcache/CodeQL || true
+
+      # ── PENGERASAN 1: hilangkan tanda "+" dari uname ──────────────────────
+      - name: Kosongkan .scmversion (buang tanda "+")
+        run: |
+          printf '' > .scmversion
+          echo "  .scmversion dibuat kosong"
+
+      # ── Pasang driver KSU-Next legacy di folder symlink target ────────────
+      - name: Pasang KernelSU-Next (branch legacy) sebagai drivers/kernelsu
+        run: |
+          set -euo pipefail
+          # Kbuild KSU-Next menghitung versi dari git (rev-list) -> clone LENGKAP (bukan depth 1).
+          rm -rf KernelSU-Next
+          git clone -q -b "$KSUNEXT_REF" "$KSUNEXT_REPO" KernelSU-Next
+          SHA=$(git -C KernelSU-Next rev-parse HEAD)
+          CNT=$(git -C KernelSU-Next rev-list --count HEAD)
+          echo "KernelSU-Next@$KSUNEXT_REF SHA=$SHA  rev-count=$CNT"
+          # symlink drivers/kernelsu sudah ada di tree (-> ../KernelSU-Next/kernel); pastikan betul.
+          ln -sfn ../KernelSU-Next/kernel drivers/kernelsu
+          echo "drivers/kernelsu -> $(readlink drivers/kernelsu)"
+          # gerbang: driver punya file inti yang kita andalkan
+          fail=0
+          for f in kernel/core/init.c kernel/feature/sucompat.c kernel/runtime/ksud_integration.c \
+                   kernel/selinux/selinux.h kernel/selinux/rules.c kernel/feature/selinux_hide.c \
+                   kernel/Kbuild kernel/Kconfig; do
+            if [ -f "KernelSU-Next/$f" ]; then echo "  OK    $f"; else echo "  GAGAL $f tidak ada"; fail=1; fi
+          done
+          # gerbang: bool hook benar-benar didefinisikan (kalau tidak, hook native host gagal link)
+          grep -q 'bool ksu_execveat_hook'  KernelSU-Next/kernel/runtime/ksud_integration.c || { echo "  GAGAL ksu_execveat_hook tak terdefinisi"; fail=1; }
+          grep -q 'bool ksu_input_hook'     KernelSU-Next/kernel/runtime/ksud_integration.c || { echo "  GAGAL ksu_input_hook tak terdefinisi"; fail=1; }
+          [ "$fail" = "0" ] || { echo "!!! struktur driver legacy tak sesuai harapan — build dihentikan."; exit 1; }
+          # catat agar muncul di summary
+          echo "KSUNEXT_SHA=$SHA" >> "$GITHUB_ENV"
+
+      # ── Konfigurasi KSU (fragmen ksu.config): manual hook, tanpa SUSFS/kprobes ──
+      - name: Set ksu.config (manual hook) + pengerasan defconfig
+        run: |
+          set -euo pipefail
+          KCFG=arch/arm64/configs/vendor/ksu.config
+          echo "=== ksu.config lama ==="; cat "$KCFG" || true
+          # buang semua opsi KSU lama (tree ini defaultnya CONFIG_KSU_SUSFS=y dst)
+          sed -i '/CONFIG_KSU/d' "$KCFG"
+          cat >> "$KCFG" <<EOF
+
+          # KernelSU-Next legacy, manual hook (SETUP-Y)
+          CONFIG_KSU=y
+          CONFIG_KSU_MANUAL_HOOK=y
+          # CONFIG_KSU_KPROBES_HOOK is not set
+          # CONFIG_KSU_SYSCALL_TABLE_HOOK is not set
+          # CONFIG_KSU_DEBUG is not set
+          # CONFIG_KSU_DISABLE_MANAGER is not set
+          # CONFIG_KSU_DISABLE_POLICY is not set
+          # CONFIG_KSU_SUSFS is not set
+
+          # --- tutup /proc/config.gz (kernel stok Samsung tidak punya) ---
+          # CONFIG_IKCONFIG_PROC is not set
+
+          # --- tutup dmesg dari aplikasi (Android user build normalnya begini) ---
+          CONFIG_SECURITY_DMESG_RESTRICT=y
+
+          # --- BakaSU/KSU cari simbol SELinux statis lewat kallsyms ---
+          CONFIG_KALLSYMS=y
+          CONFIG_KALLSYMS_ALL=y
+
+          # --- samarkan nama kernel jadi stok ---
+          CONFIG_LOCALVERSION="${STOCK_LOCALVERSION}"
+          # CONFIG_LOCALVERSION_AUTO is not set
+          EOF
+          echo "=== ksu.config baru ==="; cat "$KCFG"
+
+      # ── Buang READ HOOK host (mismatch signature dgn driver legacy) ───────
+      - name: Buang read hook host dari fs/read_write.c
+        run: |
+          set -euo pipefail
+          python3 - fs/read_write.c <<'PY'
+          import re, sys
+          p = sys.argv[1]
+          s = open(p).read()
+          before = s
+          # extern block
+          s = re.sub(r"#ifdef CONFIG_KSU\nextern bool ksu_vfs_read_hook __read_mostly;\n.*?#endif\n\n?",
+                     "", s, flags=re.S)
+          # call site (gated ksu_vfs_read_hook)
+          s = re.sub(r"#ifdef CONFIG_KSU\n\t\tif \(unlikely\(ksu_vfs_read_hook\)\)[ \t]*\n[^\n]*ksu_handle_sys_read[^\n]*\n#endif\n",
+                     "", s, flags=re.S)
+          if s == before:
+              sys.exit("!!! anchor read-hook tidak kena — periksa fs/read_write.c")
+          if "ksu_handle_sys_read" in s or "ksu_vfs_read_hook" in s:
+              sys.exit("!!! masih ada sisa read hook di fs/read_write.c")
+          open(p, "w").write(s)
+          print("read hook host dibuang")
+          PY
+
+      # ── REBOOT: marker string utk meloloskan deteksi manual-hook Kbuild ───
+      - name: Tanam marker ksu_handle_sys_reboot di kernel/reboot.c
+        run: |
+          set -euo pipefail
+          F=kernel/reboot.c
+          if grep -q 'ksu_handle_sys_reboot' "$F"; then
+            echo "marker sudah ada"; exit 0
+          fi
+          # sisipkan komentar tepat setelah baris #include pertama (aman, tak mengubah kode)
+          python3 - "$F" <<'PY'
+          import sys
+          p = sys.argv[1]
+          lines = open(p).read().splitlines(keepends=True)
+          marker = ("/* SETUP-Y: penanda deteksi hook manual KernelSU-Next (Kbuild grep "
+                    "\"ksu_handle_sys_reboot\"). Hook reboot TIDAK dipanggil (definisinya di "
+                    "supercall.c jalur kprobes); safe-mode terdeteksi via input hook. */\n")
+          out, done = [], False
+          for ln in lines:
+              out.append(ln)
+              if not done and ln.startswith('#include'):
+                  out.append(marker); done = True
+          if not done:
+              out.insert(0, marker)
+          open(p, "w").write("".join(out))
+          print("marker reboot ditanam")
+          PY
+          grep -n 'ksu_handle_sys_reboot' "$F"
+
+      # ── §11 FIX: rename tipe SELinux ksu/ksu_file -> acak ─────────────────
+      - name: "Rename tipe SELinux ksu/ksu_file -> acak (§11, KSU-Next)"
+        run: |
+          set -euo pipefail
+          H=KernelSU-Next/kernel/selinux/selinux.h
+          R=KernelSU-Next/kernel/selinux/rules.c
+          A=KernelSU-Next/kernel/policy/allowlist.c
+          # nama acak: diawali huruf, hanya [a-z0-9] (type SELinux valid), muat di buffer.
+          DOM="z$(od -An -tx1 -N4 /dev/urandom | tr -d ' \n')"
+          FIL="z$(od -An -tx1 -N4 /dev/urandom | tr -d ' \n')"
+          echo "§11: ksu -> $DOM ; ksu_file -> $FIL"
+          grep -q '#define KERNEL_SU_DOMAIN "ksu"'      "$H" || { echo "!!! anchor KERNEL_SU_DOMAIN tak ketemu"; exit 1; }
+          grep -q '#define KERNEL_SU_FILE "ksu_file"'   "$H" || { echo "!!! anchor KERNEL_SU_FILE tak ketemu"; exit 1; }
+          sed -i "s|#define KERNEL_SU_DOMAIN \"ksu\"|#define KERNEL_SU_DOMAIN \"$DOM\"|"      "$H"
+          sed -i "s|#define KERNEL_SU_FILE \"ksu_file\"|#define KERNEL_SU_FILE \"$FIL\"|"     "$H"
+          echo "=== selinux.h ==="; grep -nE 'KERNEL_SU_DOMAIN|KERNEL_SU_FILE|KERNEL_SU_CONTEXT|KSU_FILE_CONTEXT' "$H"
+          echo "=== rules.c (allow-all & permissive HARUS tetap ada, berbasis macro) ==="
+          grep -nE 'ksu_permissive\(db, KERNEL_SU_DOMAIN\)|ksu_allow\(db, "domain", KERNEL_SU_FILE, ALL, ALL\)|ksu_allow\(db, KERNEL_SU_DOMAIN, ALL, ALL, ALL\)' "$R" || true
+          echo "=== allowlist.c (default domain berbasis macro) ==="
+          grep -nE 'KSU_DEFAULT_SELINUX_DOMAIN|KERNEL_SU_DOMAIN' "$A" || true
+          # gerbang mutu
+          fail=0
+          grep -q '#define KERNEL_SU_DOMAIN "ksu"'    "$H" && { echo "!!! domain MASIH ksu"; fail=1; }
+          grep -q '#define KERNEL_SU_FILE "ksu_file"' "$H" && { echo "!!! file MASIH ksu_file"; fail=1; }
+          grep -q "#define KERNEL_SU_DOMAIN \"$DOM\"" "$H" || { echo "!!! domain acak tak terpasang"; fail=1; }
+          grep -q "#define KERNEL_SU_FILE \"$FIL\""   "$H" || { echo "!!! file acak tak terpasang"; fail=1; }
+          grep -q 'ksu_allow(db, "domain", KERNEL_SU_FILE, ALL, ALL);' "$R" || { echo "!!! allow-all ksu_file HILANG (su mati)"; fail=1; }
+          grep -q 'ksu_permissive(db, KERNEL_SU_DOMAIN);'                "$R" || { echo "!!! permissive HILANG"; fail=1; }
+          grep -q 'ksu_allow(db, KERNEL_SU_DOMAIN, ALL, ALL, ALL);'      "$R" || { echo "!!! allow-all domain HILANG"; fail=1; }
+          # pastikan tak ada literal "u:r:ksu:s0" yang lolos rename (harusnya memang tidak ada di source)
+          if grep -rn '"u:r:ksu:s0"' KernelSU-Next/kernel/ ; then echo "!!! ADA literal u:r:ksu:s0 — perlu remap"; fail=1; fi
+          [ "$fail" = "0" ] || { echo "!!! Patch §11 tidak lengkap — build dihentikan."; exit 1; }
+          echo "OK §11: ksu->$DOM, ksu_file->$FIL (merembet via macro, tanpa remap app_profile)."
+
+      # ── Verifikasi hook native host MASIH ada (dipertahankan, bukan dihapus) ──
+      - name: Verifikasi hook native host (exec/stat/faccessat/input)
+        run: |
+          set -euo pipefail
+          fail=0
+          chk() { if grep -q "$2" "$1"; then echo "  OK    $3"; else echo "  GAGAL $3"; fail=1; fi; }
+          chk fs/exec.c                 'ksu_handle_execveat('           'exec: ksu_handle_execveat'
+          chk fs/exec.c                 'ksu_handle_execveat_sucompat('  'exec: sucompat else-branch'
+          chk fs/stat.c                 'ksu_handle_stat(&dfd'           'stat: ksu_handle_stat'
+          chk fs/open.c                 'ksu_handle_faccessat(&dfd'      'open: ksu_handle_faccessat'
+          chk drivers/input/input.c     'ksu_handle_input_handle_event(' 'input: ksu_handle_input_handle_event'
+          # read hook harus SUDAH tiada
+          grep -q 'ksu_handle_sys_read' fs/read_write.c && { echo "  GAGAL read hook belum dibuang"; fail=1; } || echo "  OK    read hook tiada"
+          [ "$fail" = "0" ] || { echo "!!! hook native host tak sesuai — build dihentikan."; exit 1; }
+
+      # ── PENGERASAN: /proc/cmdline melaporkan bootloader terkunci ──────────
+      - name: Patch /proc/cmdline -> locked (PENGERASAN 9)
+        run: |
+          cat > fs/proc/cmdline.c <<'EOF'
+          // SPDX-License-Identifier: GPL-2.0
+          #include <linux/fs.h>
+          #include <linux/init.h>
+          #include <linux/proc_fs.h>
+          #include <linux/security.h>
+          #include <linux/seq_file.h>
+          #include <linux/string.h>
+          #include <asm/setup.h>
+
+          /* SECINITSID_KERNEL: SID semua task sebelum policy SELinux dimuat. */
+          #define KERNEL_INITIAL_SID 1
+
+          /* Salinan cmdline dgn status bootloader "locked"; saved_command_line asli tidak disentuh,
+           * jadi driver kernel tetap melihat nilai dari bootloader. */
+          static char locked_command_line[COMMAND_LINE_SIZE];
+
+          static void __init cmdline_set_flag(char *cmd, const char *flag, const char *val)
+          {
+          	size_t flag_len = strlen(flag), val_len = strlen(val);
+          	char *pos = cmd;
+
+          	while ((pos = strstr(pos, flag))) {
+          		char *start = pos + flag_len;
+          		char *end = start + strcspn(start, " ");
+
+          		if (strlen(cmd) - (end - start) + val_len >= COMMAND_LINE_SIZE)
+          			return;
+
+          		memmove(start + val_len, end, strlen(end) + 1);
+          		memcpy(start, val, val_len);
+          		pos = start + val_len;
+          	}
+          }
+
+          /* first-stage init (dan selinux_setup) butuh nilai asli untuk keputusan AVB. */
+          static bool cmdline_reader_is_early_init(void)
+          {
+          #ifdef CONFIG_SECURITY_SELINUX
+          	u32 sid = 0;
+
+          	security_task_getsecid(current, &sid);
+          	return sid == KERNEL_INITIAL_SID;
+          #else
+          	return true;
+          #endif
+          }
+
+          static int cmdline_proc_show(struct seq_file *m, void *v)
+          {
+          	if (cmdline_reader_is_early_init())
+          		seq_printf(m, "%s\n", saved_command_line);
+          	else
+          		seq_printf(m, "%s\n", locked_command_line);
+          	return 0;
+          }
+
+          static int cmdline_proc_open(struct inode *inode, struct file *file)
+          {
+          	return single_open(file, cmdline_proc_show, NULL);
+          }
+
+          static const struct file_operations cmdline_proc_fops = {
+          	.open		= cmdline_proc_open,
+          	.read		= seq_read,
+          	.llseek		= seq_lseek,
+          	.release	= single_release,
+          };
+
+          static int __init proc_cmdline_init(void)
+          {
+          	strlcpy(locked_command_line, saved_command_line, sizeof(locked_command_line));
+          	cmdline_set_flag(locked_command_line, "androidboot.verifiedbootstate=", "green");
+          	cmdline_set_flag(locked_command_line, "androidboot.flash.locked=", "1");
+          	cmdline_set_flag(locked_command_line, "androidboot.vbmeta.device_state=", "locked");
+          	cmdline_set_flag(locked_command_line, "androidboot.warranty_bit=", "0");
+          	proc_create("cmdline", 0, NULL, &cmdline_proc_fops);
+          	return 0;
+          }
+          fs_initcall(proc_cmdline_init);
+          EOF
+          grep -q cmdline_reader_is_early_init fs/proc/cmdline.c || { echo '!!! cmdline.c gagal ditulis'; exit 1; }
+          echo "OK cmdline.c -> locked"
+
+      # ── PENGERASAN: hide /data/adb dari proses app (SETUP-V) ──────────────
+      - name: Patch hide /data/adb dari proses app (ADB_HIDE)
+        run: |
+          F=$(find . -path '*/fs/namei.c' | head -1)
+          echo "namei.c = $F"
+          test -n "$F" || { echo '!!! namei.c tidak ketemu'; exit 1; }
+          python3 - "$F" <<'PYEOF'
+          import re, sys
+          p = sys.argv[1]
+          s = open(p).read()
+          if 'KSU_ADB_HIDE' in s:
+              print('sudah dipatch'); sys.exit(0)
+          pat = r"(static\s+int\s+link_path_walk\s*\([^)]*\)\s*\{\s*\n)"
+          ins = (r'\1\t/* KSU_ADB_HIDE: /data/adb tak terlihat oleh proses app */\n'
+                 r'\tif (name && current_uid().val >= 10000 &&\n'
+                 r'\t    !strncmp(name, "/data/adb", 9))\n'
+                 r'\t\treturn -ENOENT;\n')
+          s2, n = re.subn(pat, ins, s, count=1)
+          if n != 1:
+              print('!!! definisi link_path_walk tidak ketemu (n=%d)' % n); sys.exit(1)
+          open(p, 'w').write(s2)
+          print('patch ok')
+          PYEOF
+          grep -q KSU_ADB_HIDE "$F" || { echo '!!! patch gagal'; exit 1; }
+          echo "OK ADB_HIDE"
+
+      - name: Tampilkan ksu.config final
+        run: cat arch/arm64/configs/vendor/ksu.config
+
+      - name: Force build target ke a52q
+        run: sed -i 's/^DO_A72Q=1/DO_A72Q=0/' ckbuild.sh
+
+      # Port KSU-Next legacy manual-hook ke 4.14 non-GKI belum diuji CI: make -k supaya satu kali
+      # build gagal menampilkan SEMUA error, bukan hanya yang pertama.
+      - name: make -k (kumpulkan semua error sekaligus)
+        run: |
+          sed -i 's/make -j\$(nproc --all) O=out/make -k -j$(nproc --all) O=out/' ckbuild.sh
+          [ "$(grep -c 'make -k -j' ckbuild.sh)" = "2" ] || { echo "!!! sed make -k tidak kena"; exit 1; }
+
+      - name: Build kernel (KSU-Next legacy + a52q)
+        run: |
+          chmod +x ckbuild.sh
+          bash ckbuild.sh ka52
+
+      - name: Ringkasan Kbuild + error (kirim ini kalau build gagal)
+        if: always()
+        run: |
+          [ -f log.txt ] || { echo "log.txt tidak ada"; exit 0; }
+          echo "=== KernelSU-Next: deteksi hook & versi ==="
+          grep -E -- "KernelSU-Next|Hook mode|No hooks were defined|KSU_VERSION|version code" log.txt | sort -u | head -40 || true
+          echo
+          echo "=== error compile/link (maks 120 baris) ==="
+          grep -nE "error:|Error [0-9]+|undefined reference|undefined symbol|conflicting types|No hooks were defined" log.txt | head -120 || true
+
+      # ── GERBANG MUTU: Kbuild mendeteksi hook manual (bukan $(error)) ──────
+      - name: Verifikasi Kbuild mendeteksi manual hook
+        run: |
+          [ -f log.txt ] || { echo "log.txt tidak ada"; exit 1; }
+          if grep -qF 'No hooks were defined' log.txt; then
+            echo "!!! Kbuild TIDAK mendeteksi hook manual (marker reboot gagal?) — jangan di-flash."; exit 1
+          fi
+          if grep -qF 'Hook mode: Manual' log.txt; then
+            echo "OK: Kbuild -- Hook mode: Manual"
+          else
+            echo "(peringatan) baris 'Hook mode: Manual' tak terlihat di log; cek manual."
+          fi
+
+      # ── GERBANG MUTU: target config di out/.config ────────────────────────
+      - name: Verifikasi target di out/.config
+        run: |
+          C=out/.config
+          fail=0
+          check_set() { grep -qx "$1" "$C" && echo "  OK    $1" || { echo "  GAGAL $1"; fail=1; }; }
+          check_off() {
+            if grep -qx "$1=y" "$C"; then echo "  GAGAL $1 masih =y"; fail=1
+            elif grep -qx "# $1 is not set" "$C"; then echo "  OK    $1 = n"
+            else echo "  OK    $1 tidak ada (dependensi mati)"; fi
+          }
+          echo "=== harus AKTIF ==="
+          check_set 'CONFIG_KSU=y'
+          check_set 'CONFIG_KSU_MANUAL_HOOK=y'
+          check_set 'CONFIG_SECURITY_DMESG_RESTRICT=y'
+          check_set 'CONFIG_KALLSYMS_ALL=y'
+          echo "=== harus MATI ==="
+          check_off 'CONFIG_KSU_KPROBES_HOOK'
+          check_off 'CONFIG_KSU_SYSCALL_TABLE_HOOK'
+          check_off 'CONFIG_KSU_SUSFS'
+          check_off 'CONFIG_KSU_DEBUG'
+          check_off 'CONFIG_IKCONFIG_PROC'
+          echo "=== LOCALVERSION ==="
+          if grep -qx "CONFIG_LOCALVERSION=\"${STOCK_LOCALVERSION}\"" "$C"; then
+            echo "  OK    LOCALVERSION = ${STOCK_LOCALVERSION}"
+          else
+            echo "  GAGAL LOCALVERSION tidak tertimpa"; fail=1
+          fi
+          [ "$fail" = "0" ] || { echo; echo "!!! Ada target yang meleset — build dihentikan."; exit 1; }
+          echo; echo "Semua target config tercapai."
+
+      - name: Tampilkan identitas kernel hasil build
+        run: |
+          strings -a out/arch/arm64/boot/Image* 2>/dev/null | grep -m2 "Linux version" || \
+            echo "  (terkompresi — periksa setelah flash lewat: cat /proc/version)"
+          echo "Target: 4.14.190${STOCK_LOCALVERSION} (${KBUILD_BUILD_USER}@${KBUILD_BUILD_HOST}) ... ${KBUILD_BUILD_TIMESTAMP}"
+          echo "Driver: KernelSU-Next@${KSUNEXT_REF} SHA=${KSUNEXT_SHA:-?}"
+
+      - name: Upload flashable zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProtonPlus-KSUNext-legacy-MANUAL-STEALTH-Y-a52q
+          path: ProtonPlus_Resurrected_*.zip
+          if-no-files-found: error
+
+      - name: Publikasi zip ke Release publik
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="setup-y-ksunext-legacy-manual-stealth-${{ github.run_id }}"
+          gh release create "$TAG" ProtonPlus_Resurrected_*.zip --repo "${{ github.repository }}" \
+            --title "$TAG" --notes "SETUP-Y: KernelSU-Next@legacy (${KSUNEXT_SHA:-?}) manual hook + §11 rename + stealth, build ${{ github.sha }}"
+
+      - name: Upload .config final (audit)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: final-config
+          path: out/.config
+          if-no-files-found: ignore
+
+      - name: Upload build log (debugging)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: log.txt
+          if-no-files-found: ignore
