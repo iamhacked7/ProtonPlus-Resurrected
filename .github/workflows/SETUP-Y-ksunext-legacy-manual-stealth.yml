@@ -123,6 +123,31 @@ jobs:
           # catat agar muncul di summary
           echo "KSUNEXT_SHA=$SHA" >> "$GITHUB_ENV"
 
+      # ── Samakan UAPI driver ke manager rilis (fix "manager version too low") ─
+      # Branch legacy balapan di depan: UAPI sudah 7, tapi manager RESMI terbaru
+      # (v3.4.2, signature yg di-hardcode driver) cuma UAPI 5 -> di HP manager
+      # tampil "Working" TAPI menolak menyelesaikan setup (ksud tak jalan,
+      # /data/adb tak ter-setup): "manager version 5 too low, upgrade to 7".
+      # Evolusi UAPI 4->7 TERBUKTI 100% aditif (hanya tambah EVENT_SERVICES, flag
+      # PREINIT, struct+ioctl UID-snapshot K22/24/25; tak ada struct lama berubah
+      # layout) & macro dipakai HANYA di dispatch.c (cmd.uapi_version=...), bukan
+      # switch perilaku. Jadi aman melaporkan 5: manager(5) >= driver(5) -> puas,
+      # handler baru tetap terkompilasi tapi tak dipanggil manager UAPI-5.
+      - name: Samakan UAPI driver ke 5 (cocok manager resmi v3.4.2)
+        run: |
+          set -euo pipefail
+          F=KernelSU-Next/uapi/supercall.h
+          OLD=$(grep -E '^#define KERNEL_SU_UAPI_VERSION ' "$F" | grep -oE '[0-9]+$')
+          echo "UAPI driver asli: ${OLD:-?}"
+          sed -i -E 's/^(#define KERNEL_SU_UAPI_VERSION ).*/\15/' "$F"
+          NEW=$(grep -E '^#define KERNEL_SU_UAPI_VERSION ' "$F" | grep -oE '[0-9]+$')
+          echo "UAPI driver sekarang: ${NEW:-?}"
+          [ "$NEW" = "5" ] || { echo "!!! gagal set UAPI=5"; exit 1; }
+          # defensif: macro tak boleh dipakai sbg switch di luar dispatch.c
+          BAD=$(grep -rn 'KERNEL_SU_UAPI_VERSION' KernelSU-Next/kernel/ | grep -v 'cmd.uapi_version = KERNEL_SU_UAPI_VERSION' || true)
+          [ -z "$BAD" ] || { echo "!!! KERNEL_SU_UAPI_VERSION dipakai di tempat tak terduga:"; echo "$BAD"; exit 1; }
+          echo "OK UAPI diselaraskan ke 5 (manager v3.4.2 akan puas)"
+
       # ── Kompat 4.14: __poll_t & EPOLL* (fix build run #1) ─────────────────
       # KSU-Next legacy kernel/policy/uid_policy.c pakai __poll_t + EPOLLIN/EPOLLRDNORM
       # (return type .poll fops + wake_up_interruptible_poll). Simbol itu baru ada sejak
