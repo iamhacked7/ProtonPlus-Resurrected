@@ -36,13 +36,13 @@ name: Build ProtonPlus + KernelSU-Next legacy — MANUAL HOOK + STEALTH (a52q) [
 #     is_uid_manager/allow-uid -> ksu_install_fd + umount. Pelengkap deteksi manager + eskalasi su.
 #
 # STEALTH (dari SETUP-X):
-#   - §11 RENAME tipe ksu/ksu_file -> acak di KernelSU-Next/kernel/selinux/selinux.h. Di KSU-Next domain
-#     default dibangun COMPILE-TIME dari macro (KSU_DEFAULT_SELINUX_DOMAIN="u:r:" KERNEL_SU_DOMAIN ":s0"
-#     di allowlist.c); literal "u:r:ksu:s0" TIDAK ADA di source -> cukup ganti 2 macro, TANPA patch
-#     remap app_profile (beda BakaSU). allow-all + permissive di rules.c pakai macro -> ikut rename.
-#     Efek: DirtySepolicy yang probe "ksu"/"ksu_file" -> EINVAL seperti stok; su tetap jalan.
-#     CATATAN: profil per-app yang SUDAH tersimpan di /data/adb/ksu/.allowlist memegang string lama ->
-#     setelah flash lakukan FRESH (atau re-grant app) supaya default profile (domain acak) dipakai.
+#   - §11 DIBATALKAN (v5): tipe SELinux DIBIARKAN STOK "ksu"/"ksu_file". Rename ke acak DICOBA di v1-v4
+#     tapi TERBUKTI MERUSAK di HP (RUN#6): ksud userspace RESMI hardcode "u:r:ksu:s0" + "u:object_r:
+#     ksu_file:s0" (lihat `strings /data/adb/ksud`). Rename -> kedua string invalid di policy ->
+#     /data/adb/ksud UNLABELED -> init (enforcing) ditolak {execute} -> ksud post-fs-data/services/
+#     boot-completed GAGAL -> modul tak ter-mount -> Zygisk Next MATI (avc denied execute terbukti).
+#     Lagipula Duck tetap menandai DirtySepolicy apa pun nama tipenya. Jadi stealth SELinux kernel
+#     tak dipakai; stealth app dibangun lewat modul Zygisk (denylist/hide) di atas root yang hidup.
 #   - §12 DILEWATI: selinux_hide KSU-Next = string-match (bukan dual-policy BakaSU). Hook tulis
 #     /sys/fs/selinux/context (ksu_sel_write) DAN /proc/self/attr/current (ksu_proc_pid_attr_write)
 #     sama-sama return -EINVAL -> SIMETRIS. Setelah §11, hide-list berisi nama acak -> probe
@@ -367,39 +367,31 @@ jobs:
           grep -q 'ksu_handle_setresuid(old->uid.val, new->uid.val);' "$F" || { echo "!!! call setresuid gagal"; exit 1; }
           echo "OK setresuid hook"
 
-      # ── §11 FIX: rename tipe SELinux ksu/ksu_file -> acak ─────────────────
-      - name: "Rename tipe SELinux ksu/ksu_file -> acak (§11, KSU-Next)"
+      # ── §11: JANGAN rename tipe SELinux — biarkan STOK ksu/ksu_file ───────
+      # PELAJARAN dari uji di HP (RUN#6/v4): ksud userspace RESMI meng-HARDCODE
+      # string "u:r:ksu:s0" + "u:object_r:ksu_file:s0" (terbukti via `strings`).
+      # Me-rename KERNEL_SU_DOMAIN/KERNEL_SU_FILE -> tipe acak membuat kedua string
+      # itu INVALID di policy (avc: invalid_context) -> /data/adb/ksud jadi
+      # UNLABELED -> init (enforcing) ditolak { execute } -> ksud post-fs-data/
+      # services/boot-completed GAGAL -> modul tak ter-mount -> Zygisk Next MATI.
+      # Lagipula Duck tetap menandai "DirtySepolicy anomaly" apa pun nama tipenya,
+      # jadi rename tak memberi stealth berarti. Maka tipe DIBIARKAN STOK supaya
+      # sistem modul/Zygisk hidup; stealth app diurus lewat modul Zygisk
+      # (denylist/hide manager) di atas root.
+      - name: "§11: pastikan tipe SELinux STOK ksu/ksu_file (kompat ksud)"
         run: |
           set -euo pipefail
           H=KernelSU-Next/kernel/selinux/selinux.h
           R=KernelSU-Next/kernel/selinux/rules.c
-          A=KernelSU-Next/kernel/policy/allowlist.c
-          # nama acak: diawali huruf, hanya [a-z0-9] (type SELinux valid), muat di buffer.
-          DOM="z$(od -An -tx1 -N4 /dev/urandom | tr -d ' \n')"
-          FIL="z$(od -An -tx1 -N4 /dev/urandom | tr -d ' \n')"
-          echo "§11: ksu -> $DOM ; ksu_file -> $FIL"
-          grep -q '#define KERNEL_SU_DOMAIN "ksu"'      "$H" || { echo "!!! anchor KERNEL_SU_DOMAIN tak ketemu"; exit 1; }
-          grep -q '#define KERNEL_SU_FILE "ksu_file"'   "$H" || { echo "!!! anchor KERNEL_SU_FILE tak ketemu"; exit 1; }
-          sed -i "s|#define KERNEL_SU_DOMAIN \"ksu\"|#define KERNEL_SU_DOMAIN \"$DOM\"|"      "$H"
-          sed -i "s|#define KERNEL_SU_FILE \"ksu_file\"|#define KERNEL_SU_FILE \"$FIL\"|"     "$H"
-          echo "=== selinux.h ==="; grep -nE 'KERNEL_SU_DOMAIN|KERNEL_SU_FILE|KERNEL_SU_CONTEXT|KSU_FILE_CONTEXT' "$H"
-          echo "=== rules.c (allow-all & permissive HARUS tetap ada, berbasis macro) ==="
-          grep -nE 'ksu_permissive\(db, KERNEL_SU_DOMAIN\)|ksu_allow\(db, "domain", KERNEL_SU_FILE, ALL, ALL\)|ksu_allow\(db, KERNEL_SU_DOMAIN, ALL, ALL, ALL\)' "$R" || true
-          echo "=== allowlist.c (default domain berbasis macro) ==="
-          grep -nE 'KSU_DEFAULT_SELINUX_DOMAIN|KERNEL_SU_DOMAIN' "$A" || true
-          # gerbang mutu
-          fail=0
-          grep -q '#define KERNEL_SU_DOMAIN "ksu"'    "$H" && { echo "!!! domain MASIH ksu"; fail=1; }
-          grep -q '#define KERNEL_SU_FILE "ksu_file"' "$H" && { echo "!!! file MASIH ksu_file"; fail=1; }
-          grep -q "#define KERNEL_SU_DOMAIN \"$DOM\"" "$H" || { echo "!!! domain acak tak terpasang"; fail=1; }
-          grep -q "#define KERNEL_SU_FILE \"$FIL\""   "$H" || { echo "!!! file acak tak terpasang"; fail=1; }
-          grep -q 'ksu_allow(db, "domain", KERNEL_SU_FILE, ALL, ALL);' "$R" || { echo "!!! allow-all ksu_file HILANG (su mati)"; fail=1; }
-          grep -q 'ksu_permissive(db, KERNEL_SU_DOMAIN);'                "$R" || { echo "!!! permissive HILANG"; fail=1; }
-          grep -q 'ksu_allow(db, KERNEL_SU_DOMAIN, ALL, ALL, ALL);'      "$R" || { echo "!!! allow-all domain HILANG"; fail=1; }
-          # pastikan tak ada literal "u:r:ksu:s0" yang lolos rename (harusnya memang tidak ada di source)
-          if grep -rn '"u:r:ksu:s0"' KernelSU-Next/kernel/ ; then echo "!!! ADA literal u:r:ksu:s0 — perlu remap"; fail=1; fi
-          [ "$fail" = "0" ] || { echo "!!! Patch §11 tidak lengkap — build dihentikan."; exit 1; }
-          echo "OK §11: ksu->$DOM, ksu_file->$FIL (merembet via macro, tanpa remap app_profile)."
+          # WAJIB stok supaya cocok label hardcoded ksud (kalau upstream mengubah, hentikan utk ditinjau)
+          grep -q '#define KERNEL_SU_DOMAIN "ksu"'    "$H" || { echo "!!! KERNEL_SU_DOMAIN bukan stok \"ksu\" — tinjau"; exit 1; }
+          grep -q '#define KERNEL_SU_FILE "ksu_file"' "$H" || { echo "!!! KERNEL_SU_FILE bukan stok \"ksu_file\" — tinjau"; exit 1; }
+          # gate: aturan yang bikin su jalan harus tetap ada
+          grep -q 'ksu_allow(db, "domain", KERNEL_SU_FILE, ALL, ALL);' "$R" || { echo "!!! allow-all ksu_file HILANG (su mati)"; exit 1; }
+          grep -q 'ksu_permissive(db, KERNEL_SU_DOMAIN);'                "$R" || { echo "!!! permissive HILANG"; exit 1; }
+          grep -q 'ksu_allow(db, KERNEL_SU_DOMAIN, ALL, ALL, ALL);'      "$R" || { echo "!!! allow-all domain HILANG"; exit 1; }
+          echo "=== selinux.h (stok) ==="; grep -nE 'KERNEL_SU_DOMAIN|KERNEL_SU_FILE' "$H"
+          echo "OK §11: tipe SELinux dibiarkan stok ksu/ksu_file — rename DIBATALKAN demi kompat ksud (Zygisk hidup)."
 
       # ── Verifikasi hook native host MASIH ada (dipertahankan, bukan dihapus) ──
       - name: Verifikasi hook native host (exec/stat/faccessat/input)
