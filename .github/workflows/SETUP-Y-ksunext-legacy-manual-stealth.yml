@@ -18,16 +18,22 @@ name: Build ProtonPlus + KernelSU-Next legacy — MANUAL HOOK + STEALTH (a52q) [
 #        every build configuration"), plus ksu_handle_execveat (core/init.c),
 #        ksu_handle_execveat_sucompat/_faccessat/_stat (feature/sucompat.c),
 #        ksu_handle_input_handle_event (runtime/ksud_integration.c). Signature cocok persis.
-#   - READ HOOK host DIBUANG: host deklarasikan ksu_handle_sys_read(fd,&buf,&count) [3-arg,int] tapi
-#     driver definisikan `void ksu_handle_sys_read(unsigned int fd)` [1-arg] -> mismatch. Read hook
-#     bukan jalur eskalasi (exec hook yang utama), jadi aman dibuang (sama seperti SETUP-H).
-#   - REBOOT: host kernel/reboot.c TIDAK ada hook, padahal Kbuild legacy:
-#        HAVE_KSU_HOOK := grep -q "ksu_handle_sys_reboot" kernel/reboot.c && echo 0 || echo 1
-#        ifneq ($(HAVE_KSU_HOOK),0) -> $(error "No hooks were defined, please integrate manual hooks")
-#     Definisi asli ksu_handle_sys_reboot ada di supercall.c di dalam #ifdef KSU_KPROBES_HOOK, jadi di
-#     mode manual belum tentu ter-compile -> memanggilnya berisiko undefined-reference. grep hanya
-#     mencari STRING (komentar pun cocok), maka reboot.c cukup diberi MARKER komentar utk meloloskan
-#     deteksi TANPA risiko link. Safe-mode tetap kedeteksi via input hook (dipertahankan).
+#   - READ HOOK host DISESUAIKAN ke 1-arg: driver legacy `void ksu_handle_sys_read(unsigned int fd)`
+#     (init.rc proxy -> start ksud). Host aslinya 3-arg + gate ksu_vfs_read_hook (TAK didefinisikan
+#     driver). Fix: extern+call jadi 1-arg, buang gate (driver self-gate via ksu_init_rc_hook).
+#   - REBOOT (KOREKSI iterasi v1 — ini yg bikin manager "Not integrated"): ksu_handle_sys_reboot
+#     DIDEFINISIKAN di supercall.c DI LUAR #ifdef KSU_KPROBES_HOOK (cuma call-site kprobes baris 303
+#     yg di-guard) & supercall/supercall.o SELALU dikompilasi (Kbuild) -> AMAN dipanggil di mode
+#     manual (BUKAN undefined, dugaan v1 keliru). Ini CHANNEL FD MANAGER: manager panggil
+#     reboot(KSU_INSTALL_MAGIC1,KSU_INSTALL_MAGIC2,0,&fd) -> task_work ksu_install_fd -> ioctl GET_INFO.
+#     v1 cuma pasang KOMENTAR -> fd tak pernah terpasang -> "Not integrated". Sekarang DIPANGGIL beneran
+#     (sebelum cek CAP_SYS_BOOT krn manager bukan root; magic KSU != LINUX_REBOOT_MAGIC1 -> reboot asli
+#     tetap -EINVAL, fd dikirim via task_work saat balik ke userspace). Kbuild gate tetap lolos.
+#   - SETRESUID (hook manual BARU): driver install fd kontrol HANYA dari setuid_hook (via setresuid,
+#     normalnya lewat LSM task_fix_setuid) & reboot-magic. Di Samsung LSM security_add_hooks kemungkinan
+#     diblok RKP -> jalur fd otomatis mati. Maka pasang panggilan manual ksu_handle_setresuid di
+#     kernel/sys.c (setuid_hook.o selalu dikompilasi). Zygote setresuid(0->uid_manager/app) ->
+#     is_uid_manager/allow-uid -> ksu_install_fd + umount. Pelengkap deteksi manager + eskalasi su.
 #
 # STEALTH (dari SETUP-X):
 #   - §11 RENAME tipe ksu/ksu_file -> acak di KernelSU-Next/kernel/selinux/selinux.h. Di KSU-Next domain
@@ -219,8 +225,12 @@ jobs:
           EOF
           echo "=== ksu.config baru ==="; cat "$KCFG"
 
-      # ── Buang READ HOOK host (mismatch signature dgn driver legacy) ───────
-      - name: Buang read hook host dari fs/read_write.c
+      # ── READ HOOK host: sesuaikan ke signature driver legacy (1-arg) ──────
+      # Driver legacy: `void ksu_handle_sys_read(unsigned int fd)` (1-arg; proxy init.rc
+      # utk start ksud). Host aslinya `int ksu_handle_sys_read(fd,&buf,&count)` [3-arg] +
+      # gate `ksu_vfs_read_hook` yg TIDAK didefinisikan driver (undefined). Fix: extern+call
+      # jadi 1-arg + buang gate (driver self-gate via ksu_init_rc_hook di ksud_integration.c).
+      - name: Sesuaikan read hook host ke 1-arg (fs/read_write.c)
         run: |
           set -euo pipefail
           python3 - fs/read_write.c <<'PY'
@@ -228,47 +238,109 @@ jobs:
           p = sys.argv[1]
           s = open(p).read()
           before = s
-          # extern block
-          s = re.sub(r"#ifdef CONFIG_KSU\nextern bool ksu_vfs_read_hook __read_mostly;\n.*?#endif\n\n?",
-                     "", s, flags=re.S)
-          # call site (gated ksu_vfs_read_hook)
-          s = re.sub(r"#ifdef CONFIG_KSU\n\t\tif \(unlikely\(ksu_vfs_read_hook\)\)[ \t]*\n[^\n]*ksu_handle_sys_read[^\n]*\n#endif\n",
-                     "", s, flags=re.S)
+          # extern block -> 1-arg void; buang ksu_vfs_read_hook
+          s = re.sub(r"#ifdef CONFIG_KSU\nextern bool ksu_vfs_read_hook __read_mostly;\nextern int ksu_handle_sys_read\([^;]*\);\n#endif",
+                     "#ifdef CONFIG_KSU\nextern void ksu_handle_sys_read(unsigned int fd);\n#endif",
+                     s, flags=re.S)
+          # call site gated 3-arg -> unconditional 1-arg
+          s = re.sub(r"#ifdef CONFIG_KSU\n\t\tif \(unlikely\(ksu_vfs_read_hook\)\)[ \t]*\n\t\t\tksu_handle_sys_read\(fd, &buf, &count\);\n#endif",
+                     "#ifdef CONFIG_KSU\n\t\tksu_handle_sys_read(fd);\n#endif",
+                     s, flags=re.S)
           if s == before:
               sys.exit("!!! anchor read-hook tidak kena — periksa fs/read_write.c")
-          if "ksu_handle_sys_read" in s or "ksu_vfs_read_hook" in s:
-              sys.exit("!!! masih ada sisa read hook di fs/read_write.c")
+          if "ksu_vfs_read_hook" in s:
+              sys.exit("!!! ksu_vfs_read_hook (undefined) masih ada")
+          if "ksu_handle_sys_read(fd, &buf" in s:
+              sys.exit("!!! call site 3-arg masih ada")
+          if "ksu_handle_sys_read(fd);" not in s:
+              sys.exit("!!! call site 1-arg tidak terpasang")
           open(p, "w").write(s)
-          print("read hook host dibuang")
+          print("read hook host -> 1-arg: void ksu_handle_sys_read(fd)")
           PY
 
-      # ── REBOOT: marker string utk meloloskan deteksi manual-hook Kbuild ───
-      - name: Tanam marker ksu_handle_sys_reboot di kernel/reboot.c
+      # ── REBOOT: hook manual BENERAN (channel fd manager + CHANGE_MANAGER_UID) ──
+      # ksu_handle_sys_reboot() didefinisikan di supercall.c DI LUAR #ifdef KSU_KPROBES_HOOK &
+      # supercall.o selalu dikompilasi -> aman dipanggil di mode manual. Dipanggil SEBELUM cek
+      # CAP_SYS_BOOT (manager bukan root). Magic KSU != LINUX_REBOOT_MAGIC1 -> reboot asli tetap
+      # tolak (-EINVAL/-EPERM), fd dikirim via task_work saat balik ke userspace. Kbuild gate
+      # (grep "ksu_handle_sys_reboot" reboot.c) tetap lolos krn string ada di call beneran.
+      - name: Pasang hook reboot manual di kernel/reboot.c
         run: |
           set -euo pipefail
           F=kernel/reboot.c
-          if grep -q 'ksu_handle_sys_reboot' "$F"; then
-            echo "marker sudah ada"; exit 0
-          fi
-          # sisipkan komentar tepat setelah baris #include pertama (aman, tak mengubah kode)
           python3 - "$F" <<'PY'
           import sys
           p = sys.argv[1]
-          lines = open(p).read().splitlines(keepends=True)
-          marker = ("/* SETUP-Y: penanda deteksi hook manual KernelSU-Next (Kbuild grep "
-                    "\"ksu_handle_sys_reboot\"). Hook reboot TIDAK dipanggil (definisinya di "
-                    "supercall.c jalur kprobes); safe-mode terdeteksi via input hook. */\n")
-          out, done = [], False
-          for ln in lines:
-              out.append(ln)
-              if not done and ln.startswith('#include'):
-                  out.append(marker); done = True
-          if not done:
-              out.insert(0, marker)
-          open(p, "w").write("".join(out))
-          print("marker reboot ditanam")
+          s = open(p).read()
+          # 1) extern decl setelah #include pertama
+          if 'ksu_handle_sys_reboot' not in s:
+              decl = ('\n#ifdef CONFIG_KSU\n'
+                      'extern int ksu_handle_sys_reboot(int magic1, int magic2, '
+                      'unsigned int cmd, void __user **arg);\n#endif\n')
+              lines = s.splitlines(keepends=True)
+              out, done = [], False
+              for ln in lines:
+                  out.append(ln)
+                  if not done and ln.startswith('#include'):
+                      out.append(decl); done = True
+              if not done:
+                  out.insert(0, decl)
+              s = ''.join(out)
+          # 2) call-site di awal SYSCALL_DEFINE4(reboot), setelah deklarasi variabel
+          anchor = ('\tstruct pid_namespace *pid_ns = task_active_pid_ns(current);\n'
+                    '\tchar buffer[256];\n\tint ret = 0;\n')
+          if anchor not in s:
+              sys.exit("!!! anchor awal SYSCALL_DEFINE4(reboot) tidak ketemu")
+          call = anchor + ('\n#ifdef CONFIG_KSU\n'
+                           '\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n#endif\n')
+          s = s.replace(anchor, call, 1)
+          open(p, "w").write(s)
+          print("hook reboot manual terpasang")
           PY
-          grep -n 'ksu_handle_sys_reboot' "$F"
+          echo "=== cek reboot.c ==="; grep -n 'ksu_handle_sys_reboot' "$F"
+          grep -q 'ksu_handle_sys_reboot(magic1, magic2, cmd, &arg);' "$F" || { echo "!!! call reboot gagal"; exit 1; }
+
+      # ── SETRESUID: hook manual (fd otomatis manager/su + umount) ──────────
+      # Driver install fd kontrol HANYA dari setuid_hook (via setresuid) & reboot-magic. Jalur
+      # otomatis driver = LSM task_fix_setuid; di Samsung KEMUNGKINAN diblok RKP (security_add_hooks
+      # gagal) -> fd otomatis mati. Pasang panggilan manual: zygote setresuid(0->uid) ->
+      # is_uid_manager/allow-uid -> ksu_install_fd + ksu_handle_umount. setuid_hook.o selalu dikompilasi.
+      - name: Pasang hook setresuid manual di kernel/sys.c
+        run: |
+          set -euo pipefail
+          F=kernel/sys.c
+          python3 - "$F" <<'PY'
+          import sys
+          p = sys.argv[1]
+          s = open(p).read()
+          if 'ksu_handle_setresuid' not in s:
+              decl = ('\n#ifdef CONFIG_KSU\n'
+                      'extern int ksu_handle_setresuid(uid_t old_uid, uid_t new_uid);\n#endif\n')
+              lines = s.splitlines(keepends=True)
+              out, done = [], False
+              for ln in lines:
+                  out.append(ln)
+                  if not done and ln.startswith('#include'):
+                      out.append(decl); done = True
+              if not done:
+                  out.insert(0, decl)
+              s = ''.join(out)
+          anchor = ('\tretval = security_task_fix_setuid(new, old, LSM_SETID_RES);\n'
+                    '\tif (retval < 0)\n\t\tgoto error;\n\n\treturn commit_creds(new);')
+          if anchor not in s:
+              sys.exit("!!! anchor setresuid (LSM_SETID_RES) tidak ketemu")
+          repl = ('\tretval = security_task_fix_setuid(new, old, LSM_SETID_RES);\n'
+                  '\tif (retval < 0)\n\t\tgoto error;\n\n'
+                  '#ifdef CONFIG_KSU\n'
+                  '\tksu_handle_setresuid(old->uid.val, new->uid.val);\n#endif\n'
+                  '\treturn commit_creds(new);')
+          s = s.replace(anchor, repl, 1)
+          open(p, "w").write(s)
+          print("hook setresuid manual terpasang")
+          PY
+          echo "=== cek sys.c ==="; grep -n 'ksu_handle_setresuid' "$F"
+          grep -q 'ksu_handle_setresuid(old->uid.val, new->uid.val);' "$F" || { echo "!!! call setresuid gagal"; exit 1; }
+          echo "OK setresuid hook"
 
       # ── §11 FIX: rename tipe SELinux ksu/ksu_file -> acak ─────────────────
       - name: "Rename tipe SELinux ksu/ksu_file -> acak (§11, KSU-Next)"
@@ -315,8 +387,13 @@ jobs:
           chk fs/stat.c                 'ksu_handle_stat(&dfd'           'stat: ksu_handle_stat'
           chk fs/open.c                 'ksu_handle_faccessat(&dfd'      'open: ksu_handle_faccessat'
           chk drivers/input/input.c     'ksu_handle_input_handle_event(' 'input: ksu_handle_input_handle_event'
-          # read hook harus SUDAH tiada
-          grep -q 'ksu_handle_sys_read' fs/read_write.c && { echo "  GAGAL read hook belum dibuang"; fail=1; } || echo "  OK    read hook tiada"
+          # read hook harus 1-arg; gate ksu_vfs_read_hook (undefined) harus tiada
+          chk fs/read_write.c           'ksu_handle_sys_read(fd);'       'read: 1-arg ksu_handle_sys_read(fd)'
+          grep -q 'ksu_vfs_read_hook' fs/read_write.c && { echo "  GAGAL ksu_vfs_read_hook (undefined) masih ada"; fail=1; } || echo "  OK    ksu_vfs_read_hook tiada"
+          # reboot hook DIPANGGIL beneran (bukan komentar) -> channel fd manager
+          chk kernel/reboot.c           'ksu_handle_sys_reboot(magic1, magic2, cmd, &arg);' 'reboot: ksu_handle_sys_reboot() dipanggil'
+          # setresuid hook terpasang -> fd otomatis + umount (bypass LSM/RKP)
+          chk kernel/sys.c              'ksu_handle_setresuid(old->uid.val, new->uid.val);' 'setresuid: ksu_handle_setresuid()'
           [ "$fail" = "0" ] || { echo "!!! hook native host tak sesuai — build dihentikan."; exit 1; }
 
       # ── PENGERASAN: /proc/cmdline melaporkan bootloader terkunci ──────────
