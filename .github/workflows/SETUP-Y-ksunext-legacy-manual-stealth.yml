@@ -162,6 +162,27 @@ jobs:
           echo "=== cek konteks ==="; grep -n 'KSU_POLL_T_COMPAT\|__poll_t\|EPOLLIN' "$F" | head
           echo "OK kompat 4.14 uid_policy.c"
 
+      # ── Stub ksu_handle_devpts (fix link run #2) ──────────────────────────
+      # Tree host (fs/devpts/inode.c:618, drivers/tty/pty.c:734) memanggil
+      # `extern int ksu_handle_devpts(struct inode*)`, tapi KSU-Next legacy tak lagi
+      # mendefinisikan simbol itu -> ld.lld: undefined symbol: ksu_handle_devpts (vmlinux).
+      # Audit seluruh tree host: ksu_handle_devpts SATU-SATUNYA simbol KSU yg tak terdefinisi
+      # (execveat/sucompat/faccessat/stat/input + bool flags SUDAH ada di ksud_integration.c/
+      # sucompat.c/init.c; read-hook sudah dibuang). Tanam stub no-op di driver (bukan edit host):
+      # relabel devpts bukan jalur eskalasi (exec hook yang eskalasi), aman jadi no-op.
+      - name: "Stub ksu_handle_devpts di driver (fix undefined symbol)"
+        run: |
+          set -euo pipefail
+          F=KernelSU-Next/kernel/feature/sucompat.c
+          [ -f "$F" ] || { echo "!!! $F tidak ada"; exit 1; }
+          if grep -q 'SETUP-Y stub ksu_handle_devpts' "$F"; then
+            echo "stub sudah ada"
+          else
+            printf '\n/* SETUP-Y stub ksu_handle_devpts: host (fs/devpts/inode.c, drivers/tty/pty.c) memanggil simbol ini tapi KSU-Next legacy tak mendefinisikannya -> ld undefined. No-op aman, eskalasi lewat exec hook. */\nstruct inode;\nint ksu_handle_devpts(struct inode *inode) { return 0; }\n' >> "$F"
+          fi
+          grep -q 'int ksu_handle_devpts(struct inode \*inode)' "$F" || { echo "!!! stub devpts gagal"; exit 1; }
+          echo "OK stub ksu_handle_devpts di $F"
+
       # ── Konfigurasi KSU (fragmen ksu.config): manual hook, tanpa SUSFS/kprobes ──
       - name: Set ksu.config (manual hook) + pengerasan defconfig
         run: |
