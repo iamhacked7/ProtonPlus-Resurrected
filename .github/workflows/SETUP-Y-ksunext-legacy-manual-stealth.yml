@@ -315,7 +315,7 @@ jobs:
           s = open(p).read()
           if 'ksu_handle_setresuid' not in s:
               decl = ('\n#ifdef CONFIG_KSU\n'
-                      'extern int ksu_handle_setresuid(uid_t old_uid, uid_t new_uid);\n#endif\n')
+                      'extern int ksu_handle_setresuid(unsigned int old_uid, unsigned int new_uid);\n#endif\n')
               lines = s.splitlines(keepends=True)
               out, done = [], False
               for ln in lines:
