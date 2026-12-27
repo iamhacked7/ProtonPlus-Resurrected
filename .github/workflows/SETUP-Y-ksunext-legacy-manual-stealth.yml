@@ -117,6 +117,51 @@ jobs:
           # catat agar muncul di summary
           echo "KSUNEXT_SHA=$SHA" >> "$GITHUB_ENV"
 
+      # ── Kompat 4.14: __poll_t & EPOLL* (fix build run #1) ─────────────────
+      # KSU-Next legacy kernel/policy/uid_policy.c pakai __poll_t + EPOLLIN/EPOLLRDNORM
+      # (return type .poll fops + wake_up_interruptible_poll). Simbol itu baru ada sejak
+      # Linux 4.16; di 4.14.190 belum -> "unknown type name __poll_t" + "undeclared EPOLLIN".
+      # Tanam shim version-gated SETELAH includes (file sudah include <linux/poll.h> -> POLLIN/
+      # POLLRDNORM tersedia). Di 4.16+ blok dilewati (tak merusak build lain).
+      - name: "Kompat 4.14: __poll_t & EPOLL* di uid_policy.c"
+        run: |
+          set -euo pipefail
+          F=KernelSU-Next/kernel/policy/uid_policy.c
+          [ -f "$F" ] || { echo "!!! $F tidak ada"; exit 1; }
+          python3 - "$F" <<'PY'
+          import sys
+          p = sys.argv[1]
+          s = open(p).read()
+          if "KSU_POLL_T_COMPAT" in s:
+              print("sudah dipatch"); raise SystemExit
+          shim = (
+          "\n/* SETUP-Y: kompat Linux 4.14 — __poll_t & EPOLL* baru ada sejak 4.16 */\n"
+          "#include <linux/version.h>\n"
+          "#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 16, 0)\n"
+          "#ifndef KSU_POLL_T_COMPAT\n"
+          "#define KSU_POLL_T_COMPAT\n"
+          "typedef unsigned int __poll_t;\n"
+          "#ifndef EPOLLIN\n"
+          "#define EPOLLIN POLLIN\n"
+          "#endif\n"
+          "#ifndef EPOLLRDNORM\n"
+          "#define EPOLLRDNORM POLLRDNORM\n"
+          "#endif\n"
+          "#endif /* KSU_POLL_T_COMPAT */\n"
+          "#endif\n"
+          )
+          anchor = "#include <linux/uaccess.h>\n"
+          n = s.count(anchor)
+          if n != 1:
+              sys.exit("!!! anchor #include <linux/uaccess.h> ketemu %d kali (harus 1)" % n)
+          s = s.replace(anchor, anchor + shim, 1)
+          open(p, "w").write(s)
+          print("shim __poll_t/EPOLL* ditanam setelah includes")
+          PY
+          grep -q 'KSU_POLL_T_COMPAT' "$F" || { echo "!!! shim gagal terpasang"; exit 1; }
+          echo "=== cek konteks ==="; grep -n 'KSU_POLL_T_COMPAT\|__poll_t\|EPOLLIN' "$F" | head
+          echo "OK kompat 4.14 uid_policy.c"
+
       # ── Konfigurasi KSU (fragmen ksu.config): manual hook, tanpa SUSFS/kprobes ──
       - name: Set ksu.config (manual hook) + pengerasan defconfig
         run: |
